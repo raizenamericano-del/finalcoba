@@ -55,3 +55,6 @@ Thumbs.db
 
 # Private WhatsApp Status descriptors and cache
 data/statuses/
+/.cookies/
+# cookies sesi Instagram/YouTube (JANGAN pernah commit)
+data/.cookies/

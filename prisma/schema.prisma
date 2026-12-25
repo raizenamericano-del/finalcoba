@@ -36,42 +36,52 @@ model WaSession {
   // --- anti view once + auto forward (ke nomor tujuan) --------------------
   // Nomor tujuan forward (format internasional tanpa +, mis. 62812...).
   // Diisi lewat form Web Panel (halaman Otomatis / saat tambah sesi).
-  forwardTargetNumber    String?
+  forwardTargetNumber  String?
   // Anti View Once: media sekali-lihat otomatis di-download lalu dikirim
   // ulang (tanpa view-once) ke nomor tujuan.
-  antiViewOnceEnabled    Boolean   @default(true)
-  antiViewOnceForward    Boolean   @default(true)
-  antiViewOnceCount      Int       @default(0)
-  lastAntiViewOnceAt     DateTime?
+  antiViewOnceEnabled  Boolean   @default(true)
+  antiViewOnceForward  Boolean   @default(true)
+  antiViewOnceCount    Int       @default(0)
+  lastAntiViewOnceAt   DateTime?
   // Auto Forward: teruskan pesan masuk ke nomor tujuan.
-  autoForwardEnabled     Boolean   @default(false)
+  autoForwardEnabled   Boolean   @default(false)
   // all | private | group | status | viewonce | keyword
-  autoForwardScope       String    @default("all")
+  autoForwardScope     String    @default("all")
   // Kata kunci untuk scope "keyword" (contains, case-insensitive).
-  autoForwardKeyword     String?
-  autoForwardCount       Int       @default(0)
-  lastAutoForwardAt      DateTime?
+  autoForwardKeyword   String?
+  autoForwardCount     Int       @default(0)
+  lastAutoForwardAt    DateTime?
   // Anti Delete (anti revoke): pesan yang dihapus pengirim tetap disimpan
   // (isi tidak dikosongkan) dan bisa diteruskan ke nomor tujuan.
-  antiDeleteEnabled      Boolean   @default(true)
-  antiDeleteForward      Boolean   @default(true)
-  antiDeleteCount        Int       @default(0)
-  lastAntiDeleteAt       DateTime?
+  antiDeleteEnabled    Boolean   @default(true)
+  antiDeleteForward    Boolean   @default(true)
+  antiDeleteCount      Int       @default(0)
+  lastAntiDeleteAt     DateTime?
   // AI Agent (Rifky AI): asisten WhatsApp pribadi ala Meta AI — balas otomatis
   // dengan ingatan percakapan. Aktif/nonaktif lewat Web Panel (Otomatis).
-  aiAgentEnabled         Boolean   @default(false)
+  aiAgentEnabled       Boolean   @default(false)
   // private | group | all
-  aiAgentScope           String    @default("private")
-  aiAgentCount           Int       @default(0)
-  lastAiAgentAt          DateTime?
+  aiAgentScope         String    @default("private")
+  aiAgentCount         Int       @default(0)
+  lastAiAgentAt        DateTime?
+  // Auto follow-up: prospek berstatus baru yang diam >24 jam dikirimi
+  // follow-up sopan sekali oleh AI Agent.
+  aiFollowUpEnabled    Boolean   @default(false)
+  // Moderasi grup: pesan yang mengandung kata kunci otomatis dihapus
+  // (bot harus admin di grup itu). Daftar kata dipisah koma.
+  aiModerationEnabled  Boolean   @default(false)
+  aiModerationKeywords String?
 
-  chats       Chat[]
-  messages    Message[]
-  rules       AutoReplyRule[]
-  forwardLogs ForwardLog[]
+  chats              Chat[]
+  messages           Message[]
+  rules              AutoReplyRule[]
+  forwardLogs        ForwardLog[]
+  scheduledMessages  ScheduledMessage[]
+  leads              Lead[]
+  broadcastCampaigns BroadcastCampaign[]
+  contacts           Contact[]
 
   @@map("wa_sessions")
-  contacts  Contact[]
 }
 
 /// Riwayat forward otomatis (anti view once + auto forward) untuk audit di UI.
@@ -220,13 +230,19 @@ model Contact {
   sessionId    String
   jid          String
   phoneNumber  String?
-  /** Nama yang kamu simpan di HP. */
+  /**
+   * Nama yang kamu simpan di HP.
+   */
   name         String?
-  /** Nama yang dipakai kontak itu sendiri di WhatsApp. */
+  /**
+   * Nama yang dipakai kontak itu sendiri di WhatsApp.
+   */
   notify       String?
   verifiedName String?
   imgUrl       String?
-  /** sync = dari WhatsApp, pesan = dari pengirim chat, manual = diimpor di panel */
+  /**
+   * sync = dari WhatsApp, pesan = dari pengirim chat, manual = diimpor di panel
+   */
   source       String   @default("sync")
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -236,4 +252,81 @@ model Contact {
   @@unique([sessionId, jid])
   @@index([sessionId, phoneNumber])
   @@map("contacts")
+}
+
+/**
+ * Pesan terjadwal — dibuat oleh AI Agent saat owner memerintahkan reminder
+ * ("ingatkan saya 30 menit lagi ...") atau /jadwal. Dikirim oleh scheduler
+ * di session-manager (polling 30 detik) ke jid tujuan.
+ */
+model ScheduledMessage {
+  id                 String    @id @default(cuid())
+  sessionId          String
+  jid                String
+  chatId             String?
+  text               String
+  runAt              DateTime
+  sentAt             DateTime?
+  error              String?
+  /// jika diisi, pesan berulang tiap N menit (runAt digeser maju, sentAt null)
+  repeatEveryMinutes Int?
+  lastSentAt         DateTime?
+  createdAt          DateTime  @default(now())
+
+  session WaSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([runAt])
+  @@map("scheduled_messages")
+}
+
+/**
+ * Lead / prospek — dicatat oleh AI Agent dari perintah owner ("catat: ..."),
+ * atau lewat halaman Prospek di panel.
+ */
+model Lead {
+  id             String    @id @default(cuid())
+  sessionId      String
+  jid            String    @default("")
+  name           String?
+  phone          String?
+  note           String
+  /**
+   * new | contacted | done
+   */
+  status         String    @default("new")
+  chatId         String?
+  followUpSentAt DateTime?
+  createdAt      DateTime  @default(now())
+
+  session WaSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, status])
+  @@map("leads")
+}
+
+/**
+ * Broadcast terjadwal — dikirim bertahap (1 pesan / 3 detik) dari WA yang
+ * dipairing, untuk pelanggan yang menyetujui. Diproses oleh scheduler.
+ */
+model BroadcastCampaign {
+  id          String    @id @default(cuid())
+  sessionId   String
+  message     String
+  /// digit dipisah koma (dinormalisasi)
+  numbers     String
+  scheduledAt DateTime
+  /// pending | sending | done | failed | cancelled
+  status      String    @default("pending")
+  totalCount  Int       @default(0)
+  sentCount   Int       @default(0)
+  failCount   Int       @default(0)
+  nextIndex   Int       @default(0)
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  session WaSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([scheduledAt, status])
+  @@map("broadcast_campaigns")
 }

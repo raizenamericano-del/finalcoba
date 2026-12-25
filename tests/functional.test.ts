@@ -45,6 +45,8 @@ const session = await prisma.waSession.create({
 })
 
 const sendToWa: unknown[] = []
+const groupActions: { jid: string; participants: string[]; action: string }[] = []
+const groupSettings: { jid: string; setting: string }[] = []
 const live = {
   sessionId: session.id,
   sock: {
@@ -54,6 +56,14 @@ const live = {
     sendMessage: async (_jid: string, content: unknown) => {
       sendToWa.push(content)
       return { key: { id: `OUT${sendToWa.length}`, remoteJid: 'x@s.whatsapp.net', fromMe: true } }
+    },
+    groupParticipantsUpdate: async (jid: string, participants: string[], action: string) => {
+      groupActions.push({ jid, participants, action })
+      return { status: 200 }
+    },
+    groupSettingUpdate: async (jid: string, setting: string) => {
+      groupSettings.push({ jid, setting })
+      return {}
     },
     // Verifikasi nomor (halaman Kontak -> "Tambah nomor"). Nomor yang berakhiran
     // 0000 sengaja dianggap tidak terdaftar di WhatsApp supaya jalur gagal teruji.
@@ -92,6 +102,9 @@ const manager = sessionManager as unknown as {
   sendReaction: (s: string, m: string, e: string) => Promise<unknown>
   deleteMessage: (s: string, m: string, scope: 'me' | 'everyone') => Promise<unknown>
   updateForwardSettings: (s: string, i: Record<string, unknown>) => Promise<unknown>
+  runDueScheduledMessages: (now?: Date) => Promise<number>
+  runLeadFollowUps: () => Promise<number>
+  processBroadcastCampaigns: () => Promise<number>
 }
 const now = () => Math.floor(Date.now() / 1000)
 const mk = (o: Record<string, unknown>) => ({ pushName: 'Kontak', messageTimestamp: now(), ...o } as never)
@@ -1117,6 +1130,271 @@ console.log('\n=== 22. AI AGENT (Rifky AI) ===')
   } finally {
     globalThis.fetch = realFetch
   }
+}
+
+console.log('\n=== 23. AI AGENT AGENTIC (aksi nyata owner) ===')
+{
+  // Aksi nyata AI Agent hanya untuk owner (6289519625418) + perlu AI aktif.
+  const ownerChat = '6289519625418@s.whatsapp.net'
+  await manager.updateForwardSettings(session.id, { aiAgentEnabled: true, aiAgentScope: 'private' })
+
+  // 23a. Kirim WA ke nomor lain — wajib konfirmasi dulu
+  const sendBefore = sendToWa.length
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: ownerChat, fromMe: false, id: 'AG-1' },
+    message: { conversation: 'kirim wa ke 628777001122 bilang tes dari Rifky' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  const afterAg1 = sendToWa.slice(sendBefore) as { text?: string }[]
+  check('bot minta konfirmasi dulu (belum kirim)', !afterAg1.some((c) => c?.text === 'tes dari Rifky'))
+  check('konfirmasi menyebut nomor tujuan', afterAg1.some((c) => String(c?.text ?? '').includes('628777001122')), afterAg1)
+
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: ownerChat, fromMe: false, id: 'AG-2' },
+    message: { conversation: 'ya' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  const afterAg2 = sendToWa.slice(sendBefore) as { text?: string }[]
+  check('pesan terkirim ke nomor tujuan setelah "ya"', afterAg2.some((c) => c?.text === 'tes dari Rifky'), afterAg2)
+  check('konfirmasi sukses dibalas', afterAg2.some((c) => String(c?.text ?? '').includes('Terkirim')))
+  check('pesan terkirim tersimpan di chat target', Boolean(await (async () => {
+    const targetChat = await prisma.chat.findFirst({ where: { sessionId: session.id, jid: '628777001122@s.whatsapp.net' } })
+    if (!targetChat) return false
+    return prisma.message.findFirst({ where: { chatId: targetChat.id, fromMe: true, text: 'tes dari Rifky' } })
+  })()))
+
+  // 23a2. Alur "tidak" — dibatalkan tanpa kirim
+  const cancelBefore = sendToWa.length
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: ownerChat, fromMe: false, id: 'AG-2B' },
+    message: { conversation: 'kirim wa ke 628777001123 bilang jangan dikirim' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: ownerChat, fromMe: false, id: 'AG-2C' },
+    message: { conversation: 'tidak' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  check('alur batal: pesan tidak terkirim', !(sendToWa.slice(cancelBefore) as { text?: string }[]).some((c) => c?.text === 'jangan dikirim'))
+
+  // 23b. Reminder terjadwal
+  const remindBefore = sendToWa.length
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: ownerChat, fromMe: false, id: 'AG-3' },
+    message: { conversation: 'ingatkan saya 5 menit lagi test agentic' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  const sched = await prisma.scheduledMessage.findFirst({ where: { sessionId: session.id, text: 'test agentic' } })
+  check('reminder tersimpan di scheduled_messages', Boolean(sched) && sched!.runAt.getTime() > Date.now())
+  check('bot membalas dengan waktu reminder', (sendToWa.slice(remindBefore) as { text?: string }[]).some((c) => String(c?.text ?? '').includes('⏰')))
+  // Anggap sudah jatuh tempo → jalankan runner
+  await prisma.scheduledMessage.update({ where: { id: sched!.id }, data: { runAt: new Date(Date.now() - 1000) } })
+  await manager.runDueScheduledMessages()
+  const schedAfter = await prisma.scheduledMessage.findUnique({ where: { id: sched!.id } })
+  check('runner mengirim pengingat jatuh tempo', (sendToWa.slice(remindBefore) as { text?: string }[]).some((c) => String(c?.text ?? '').includes('Pengingat: test agentic')))
+  check('pengingat ditandai terkirim (sentAt terisi)', Boolean(schedAfter?.sentAt))
+
+  // 23c. Catat prospek
+  const leadBefore = sendToWa.length
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: ownerChat, fromMe: false, id: 'AG-4' },
+    message: { conversation: 'catat: Budi 081234567890 mau kaos ukuran L' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  const lead = await prisma.lead.findFirst({ where: { sessionId: session.id, note: { contains: 'Budi' } } })
+  check('prospek tersimpan di leads', Boolean(lead) && lead!.note.includes('kaos'))
+  check('nomor HP prospek diekstrak otomatis', lead?.phone === '6281234567890', lead?.phone)
+  check('bot konfirmasi prospek tercatat', (sendToWa.slice(leadBefore) as { text?: string }[]).some((c) => String(c?.text ?? '').includes('Prospek tercatat')))
+
+  // 23d. KEAMANAN: non-owner tidak bisa menyuruh aksi nyata
+  const strangerBefore = sendToWa.length
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: '6282222000109@s.whatsapp.net', fromMe: false, id: 'AG-5' },
+    message: { conversation: 'kirim wa ke 628777001124 bilang halo' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  check('non-owner: tidak ada pesan terkirim', !(sendToWa.slice(strangerBefore) as { text?: string }[]).some((c) => c?.text === 'halo'))
+  check('non-owner: tidak ada lead tercatat', (await prisma.lead.count({ where: { sessionId: session.id, note: 'halo' } })) === 0)
+
+  // 23e. Parser agentic (pure)
+  const { parseSendIntent, parseReminderIntent, parseLeadIntent, parseConfirmation } = await import('@/lib/ai/agentic')
+  check('parseSendIntent alur natural', parseSendIntent('kirim wa ke 081234567890 bilang tes', () => '6281234567890')?.to === '6281234567890')
+  check('parseReminderIntent relatif', Boolean(parseReminderIntent('ingatkan saya 10 menit lagi minum air')))
+  check('parseReminderIntent absolut', Boolean(parseReminderIntent('ingatkan saya besok jam 09:00 jemput paket')))
+  check('parseLeadIntent tangkap catatan', parseLeadIntent('catat: Budi mau kaos L')?.note.includes('Budi') === true)
+  check('parseConfirmation ya/tidak', parseConfirmation('ya') === 'yes' && parseConfirmation('tidak') === 'no' && parseConfirmation('mungkin') === null)
+}
+
+console.log('\n=== 24. SUPER RIFKY AI (tools + grup + follow-up + broadcast) ===')
+{
+  const ownerChat = '6289519625418@s.whatsapp.net'
+  await manager.updateForwardSettings(session.id, { aiAgentEnabled: true, aiAgentScope: 'private' })
+
+  // 24a. Skema tool valid & unik (kontrak OpenAI untuk gateway)
+  const { OWNER_TOOLS } = await import('@/lib/ai/tools')
+  const names = OWNER_TOOLS.map((t) => t.function.name)
+  check('OWNER_TOOLS terdaftar & tidak duplikat', new Set(names).size === names.length && names.length === 13, names)
+  check('setiap tool bertipe function + parameters object', OWNER_TOOLS.every(
+    (t) => t.type === 'function' && t.function.parameters?.type === 'object' && Boolean(t.function.description),
+  ))
+  const sendWa = OWNER_TOOLS.find((t) => t.function.name === 'send_wa')
+  check('send_wa butuh target & message', JSON.stringify(sendWa?.function.parameters.required) === JSON.stringify(['target', 'message']))
+
+  // 24b. Reminder berulang: tetap aktif setelah dikirim, runAt mundur ke depan
+  const repeat = await prisma.scheduledMessage.create({
+    data: {
+      sessionId: session.id,
+      jid: ownerChat,
+      chatId: null,
+      text: 'minum obat teratur',
+      runAt: new Date(Date.now() - 1000),
+      repeatEveryMinutes: 5,
+    },
+  })
+  await manager.runDueScheduledMessages()
+  const repeatAfter = await prisma.scheduledMessage.findUnique({ where: { id: repeat.id } })
+  check('reminder berulang dikirim', Boolean(repeatAfter?.lastSentAt))
+  check('reminder berulang TIDAK ditandai sent (tetap aktif)', repeatAfter?.sentAt === null)
+  check('reminder berulang mundur ke occurrence berikutnya', Boolean(repeatAfter && repeatAfter.runAt.getTime() > Date.now()))
+
+  // 24c. Auto follow-up prospek diam >24 jam (sekali saja)
+  await manager.updateForwardSettings(session.id, { aiFollowUpEnabled: true })
+  const staleLead = await prisma.lead.create({
+    data: {
+      sessionId: session.id,
+      jid: '628777002211@s.whatsapp.net',
+      name: 'Prospek Diam',
+      note: 'tanya harga kaos',
+      status: 'new',
+      createdAt: new Date(Date.now() - 2 * 24 * 3600_000),
+    },
+  })
+  const freshLead = await prisma.lead.create({
+    data: {
+      sessionId: session.id,
+      jid: '628777002212@s.whatsapp.net',
+      name: 'Prospek Baru',
+      note: 'baru bertanya tadi',
+      status: 'new',
+    },
+  })
+  const followBefore = sendToWa.length
+  const followSent = await manager.runLeadFollowUps()
+  const staleAfter = await prisma.lead.findUnique({ where: { id: staleLead.id } })
+  const freshAfter = await prisma.lead.findUnique({ where: { id: freshLead.id } })
+  check('follow-up terkirim minimal 1 (prospek diam)', followSent >= 1, followSent)
+  check('prospek diam ditandai followUpSentAt', Boolean(staleAfter?.followUpSentAt))
+  check('prospek baru TIDAK dikirimi', freshAfter?.followUpSentAt === null)
+  const follow2 = await manager.runLeadFollowUps()
+  check('follow-up tidak diulang dua kali', follow2 === 0, follow2)
+  await manager.updateForwardSettings(session.id, { aiFollowUpEnabled: false })
+
+  // 24d. Broadcast terjadwal: kirim maks 8/tick, jeda antar batch, status jadi done
+  const bc = await prisma.broadcastCampaign.create({
+    data: {
+      sessionId: session.id,
+      message: 'halo ini broadcast uji',
+      numbers: '628777003311,628777003312',
+      scheduledAt: new Date(Date.now() - 1000),
+      totalCount: 2,
+    },
+  })
+  const broadcastBefore = sendToWa.length
+  await manager.processBroadcastCampaigns()
+  const bcAfter = await prisma.broadcastCampaign.findUnique({ where: { id: bc.id } })
+  check('broadcast mengirim 2 pesan', (sendToWa.slice(broadcastBefore) as { text?: string }[]).filter((c) => c?.text === 'halo ini broadcast uji').length === 2)
+  check('broadcast: sentCount=2, status done', bcAfter?.sentCount === 2 && bcAfter?.status === 'done', bcAfter)
+
+  // Campaign yang belum waktunya tidak dikirim
+  const future = await prisma.broadcastCampaign.create({
+    data: {
+      sessionId: session.id,
+      message: 'jangan kirim dulu',
+      numbers: '628777003313',
+      scheduledAt: new Date(Date.now() + 24 * 3600_000),
+      totalCount: 1,
+    },
+  })
+  await manager.processBroadcastCampaigns()
+  const futureAfter = await prisma.broadcastCampaign.findUnique({ where: { id: future.id } })
+  check('campaign terjadwal masa depan tidak dikirim', futureAfter?.status === 'pending' && futureAfter?.sentCount === 0)
+  await prisma.broadcastCampaign.delete({ where: { id: future.id } })
+
+  // 24e. Moderasi grup: pesan berisi kata kunci dihapus otomatis (bot admin)
+  await manager.updateForwardSettings(session.id, { aiModerationEnabled: true, aiModerationKeywords: 'spam, pinjaman' })
+  const modBefore = sendToWa.length
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: '628777004444@g.us', fromMe: false, id: 'MOD-1', participant: '628777005555@s.whatsapp.net' },
+    message: { conversation: 'promo pinjaman online bung!' },
+    pushName: 'Spammer',
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  check('pesan spam di grup dihapus (payload delete)', (sendToWa.slice(modBefore) as { delete?: { id?: string } }[]).some((c) => c?.delete?.id === 'MOD-1'), sendToWa.slice(modBefore))
+
+  const mod2Before = sendToWa.length
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: '628777004444@g.us', fromMe: false, id: 'MOD-2', participant: '628777005555@s.whatsapp.net' },
+    message: { conversation: 'mau tanya soal kaos polos' },
+    pushName: 'Normal',
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  check('pesan normal tidak dihapus', !(sendToWa.slice(mod2Before) as { delete?: { id?: string } }[]).some((c) => c?.delete?.id === 'MOD-2'))
+  await manager.updateForwardSettings(session.id, { aiModerationEnabled: false, aiModerationKeywords: null })
+
+  // 24f. Konfirmasi kick: "ya" dari owner mengeksekusi groupParticipantsUpdate (remove)
+  const seedPending = async (
+    jid: string,
+    pending: { kind: 'group_kick' | 'group_announce'; to: string; message: string },
+  ) => {
+    const row = await prisma.chat.findFirst({ where: { sessionId: session.id, jid } })
+    ;(sessionManager as unknown as { pendingAgentic: Map<string, unknown> }).pendingAgentic.set(
+      row!.id,
+      { ...pending, expiresAt: Date.now() + 60_000 },
+    )
+    return row!
+  }
+  const groupRow = await prisma.chat.findFirst({ where: { sessionId: session.id, jid: '628777004444@g.us' } })
+  const kicksBefore = groupActions.length
+  await seedPending(groupRow!.jid, { kind: 'group_kick', to: '628777006666@s.whatsapp.net', message: 'Target Enam Enam' })
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: groupRow!.jid, fromMe: false, id: 'GRP-OK', participant: '6289519625418@s.whatsapp.net' },
+    message: { conversation: 'ya' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  check('konfirmasi grup (tanpa mention) mengeksekusi kick', groupActions.length === kicksBefore + 1 && groupActions.at(-1)?.action === 'remove' && groupActions.at(-1)?.participants[0] === '628777006666@s.whatsapp.net', groupActions.at(-1))
+
+  // 24g. Konfirmasi announce: "tidak" membatalkan tanpa memanggil groupSettingUpdate
+  const settingsBefore = groupSettings.length
+  await seedPending(groupRow!.jid, { kind: 'group_announce', to: 'announce', message: '' })
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: groupRow!.jid, fromMe: false, id: 'GRP-NO', participant: '6289519625418@s.whatsapp.net' },
+    message: { conversation: 'tidak' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  check('batal announce: groupSettingUpdate tidak dipanggil', groupSettings.length === settingsBefore)
+
+  // 24h. Konfirmasi announce: "ya" mengubah pengaturan grup
+  await seedPending(groupRow!.jid, { kind: 'group_announce', to: 'announce', message: '' })
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: groupRow!.jid, fromMe: false, id: 'GRP-ANN', participant: '6289519625418@s.whatsapp.net' },
+    message: { conversation: 'ya' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  check('ya announce: groupSettingUpdate = announcement', groupSettings.at(-1)?.setting === 'announcement', groupSettings.at(-1))
+
+  // 24i. Konfirmasi kick di chat pribadi ditolak sopan (bukan grup)
+  const kicksBeforePrivate = groupActions.length
+  await seedPending('6289519625418@s.whatsapp.net', { kind: 'group_kick', to: '628777006667@s.whatsapp.net', message: 'Target Privat' })
+  await manager.handleIncomingMessage(live, mk({
+    key: { remoteJid: '6289519625418@s.whatsapp.net', fromMe: false, id: 'GRP-PVT' },
+    message: { conversation: 'ya' },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  check('kick di chat pribadi ditolak, tidak ada aksi grup', groupActions.length === kicksBeforePrivate)
+
+  // Bersih-bersih
+  await prisma.scheduledMessage.deleteMany({ where: { sessionId: session.id, text: { in: ['minum obat teratur'] } } })
+  await prisma.broadcastCampaign.deleteMany({ where: { sessionId: session.id } })
 }
 
 socket.close()

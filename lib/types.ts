@@ -53,6 +53,9 @@ export interface SessionDTO {
   aiAgentScope?: AiAgentScope | string
   aiAgentCount?: number
   lastAiAgentAt?: string | null
+  aiFollowUpEnabled?: boolean
+  aiModerationEnabled?: boolean
+  aiModerationKeywords?: string | null
 }
 
 /** Pengaturan Anti View Once + Auto Forward per sesi (halaman Otomatis). */
@@ -75,6 +78,9 @@ export interface ForwardSettingsDTO {
   aiAgentScope: AiAgentScope
   aiAgentCount: number
   lastAiAgentAt: string | null
+  aiFollowUpEnabled: boolean
+  aiModerationEnabled: boolean
+  aiModerationKeywords: string | null
 }
 
 export interface ForwardLogDTO {

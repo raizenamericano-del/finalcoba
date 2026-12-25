@@ -71,6 +71,7 @@ async function main() {
     })
     .finally(() => {
       sessionManager.startWatchdog()
+      sessionManager.startScheduler()
     })
 
   const shutdown = async (signal: string) => {

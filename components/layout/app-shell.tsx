@@ -10,6 +10,8 @@ import {
   BellRing,
   Bot,
   Contact,
+  Megaphone,
+  NotebookPen,
   Send,
   SmartphoneNfc,
   BookOpen,
@@ -20,6 +22,7 @@ import {
   Radio,
   Server,
   ShieldAlert,
+  UsersRound,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -36,6 +39,8 @@ const NAV: { href: string; label: string; short?: string; icon: typeof Bell }[] 
   { href: '/kontak', label: 'Kontak', short: 'Kontak', icon: Contact },
   { href: '/pair', label: 'Pairing', short: 'Pair', icon: QrCode },
   { href: '/otomatis', label: 'Otomatis', short: 'Auto', icon: Bot },
+  { href: '/broadcast', label: 'Siaran', short: 'Siaran', icon: Megaphone },
+  { href: '/prospek', label: 'Prospek', short: 'Prospek', icon: UsersRound },
   { href: '/analitik', label: 'Analitik', short: 'Stats', icon: BarChart3 },
   { href: '/notifikasi', label: 'Notifikasi', short: 'Notif', icon: BellRing },
   { href: '/docs', label: 'Panduan', short: 'Panduan', icon: BookOpen },

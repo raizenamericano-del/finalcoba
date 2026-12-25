@@ -85,6 +85,9 @@ interface ForwardSettings {
   aiAgentScope: 'private' | 'group' | 'all'
   aiAgentCount: number
   lastAiAgentAt: string | null
+  aiFollowUpEnabled: boolean
+  aiModerationEnabled: boolean
+  aiModerationKeywords: string | null
 }
 
 const AI_SCOPE_LABEL: Record<ForwardSettings['aiAgentScope'], string> = {
@@ -367,6 +370,9 @@ function ForwardCard({ sessionId }: { sessionId: string }) {
   const [adForward, setAdForward] = React.useState(true)
   const [aiEnabled, setAiEnabled] = React.useState(false)
   const [aiScope, setAiScope] = React.useState<ForwardSettings['aiAgentScope']>('private')
+  const [aiFollowUp, setAiFollowUp] = React.useState(false)
+  const [aiModEnabled, setAiModEnabled] = React.useState(false)
+  const [aiModKeywords, setAiModKeywords] = React.useState('')
   const [saving, setSaving] = React.useState(false)
 
   React.useEffect(() => {
@@ -382,6 +388,9 @@ function ForwardCard({ sessionId }: { sessionId: string }) {
     setAdForward(settings.antiDeleteForward)
     setAiEnabled(settings.aiAgentEnabled)
     setAiScope(settings.aiAgentScope ?? 'private')
+    setAiFollowUp(settings.aiFollowUpEnabled ?? false)
+    setAiModEnabled(settings.aiModerationEnabled ?? false)
+    setAiModKeywords(settings.aiModerationKeywords ?? '')
   }, [data])
 
   async function save(event?: React.FormEvent) {
@@ -399,6 +408,9 @@ function ForwardCard({ sessionId }: { sessionId: string }) {
         antiDeleteForward: adForward,
         aiAgentEnabled: aiEnabled,
         aiAgentScope: aiScope,
+        aiFollowUpEnabled: aiFollowUp,
+        aiModerationEnabled: aiModEnabled,
+        aiModerationKeywords: aiModEnabled ? aiModKeywords.trim() || null : null,
       })
       toast.success('Pengaturan forward tersimpan')
       void mutate()
@@ -585,14 +597,14 @@ function ForwardCard({ sessionId }: { sessionId: string }) {
               manusia, mengingat konteks percakapan (24 pesan terakhir), tahu bahwa Rifky adalah
               pemiliknya, dan bisa mengumpulkan detail order/komplain lalu meneruskannya.
               <br />
-              👁️ Bisa <b>melihat &amp; menjelaskan gambar</b> yang dikirim user (vision) · 🎨 Bisa{' '}
-              <b>membuat gambar</b> — ketik <i>“buatkan gambar kucing astronot”</i> dan gambarnya
-              langsung dikirim.
+              <b>Super Agent (khusus kamu):</b> perintah dengan bahasa natural — “kirim wa ke
+              62812… bilang …”, “berapa pesan masuk hari ini?”, “cari nomor Budi”, “cari chat soal
+              invoice”, “ingatkan saya 2 jam lagi …”, “buatkan gambar …”, “cari gambar kucing”,
+              “download &lt;link&gt;”, “ganti nama grup …”, “hanya admin yang boleh kirim”,
+              “kick/add …”.
               <br />
-              📌 <b>Cari gambar Pinterest</b> — ketik <i>“carikan gambar kucing”</i> atau{' '}
-              <i>/pin kucing</i> · ⬇️ <b>All Downloader</b> — ketik{' '}
-              <i>“download &lt;link&gt;”</i> untuk unduh video/audio dari link (link mp4 langsung &amp;
-              TikTok didukung).
+              👁️ Bisa <b>melihat &amp; menjelaskan gambar</b> yang dikirim user (vision) · 🎨 Bisa{' '}
+              <b>membuat gambar</b> · 📌 <b>Cari gambar Pinterest</b> · ⬇️ <b>All Downloader</b>.
             </p>
             <div className="flex flex-wrap items-center gap-2 pl-6">
               <label className="text-[10px] font-medium text-muted-foreground" htmlFor="ai-scope">
@@ -612,9 +624,41 @@ function ForwardCard({ sessionId }: { sessionId: string }) {
                 ))}
               </select>
               <span className="text-[10px] text-muted-foreground/70">
-                di grup, AI hanya membalas bila ditag/mention atau pesan diawali “ai ”
+                di grup, AI hanya membalas bila ditag/mention atau diawali “ai ”
               </span>
             </div>
+
+            <label className="flex items-center gap-2 pl-6 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={aiFollowUp}
+                onChange={(event) => setAiFollowUp(event.target.checked)}
+                className="h-3.5 w-3.5 rounded border-white/20 bg-white/5 accent-violet-400"
+              />
+              🔄 Auto follow-up prospek — kirimi pesan sopan ke prospek berstatus “Baru”
+              yang diam &gt;24 jam (sekali saja)
+            </label>
+
+            <label className="flex items-center gap-2 pl-6 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={aiModEnabled}
+                onChange={(event) => setAiModEnabled(event.target.checked)}
+                className="h-3.5 w-3.5 rounded border-white/20 bg-white/5 accent-violet-400"
+              />
+              🧹 Moderasi grup — hapus otomatis pesan berisi kata kunci (bot harus admin)
+            </label>
+            {aiModEnabled && (
+              <div className="pl-6">
+                <Input
+                  value={aiModKeywords}
+                  onChange={(event) => setAiModKeywords(event.target.value)}
+                  placeholder="kata kunci dipisah koma, mis. judi, spam, slot, link"
+                  maxLength={500}
+                  className="max-w-md"
+                />
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-2">

@@ -43,6 +43,9 @@ type SessionRecord = {
   aiAgentScope?: string
   aiAgentCount?: number
   lastAiAgentAt?: Date | null
+  aiFollowUpEnabled?: boolean
+  aiModerationEnabled?: boolean
+  aiModerationKeywords?: string | null
 }
 
 export function toSessionDTO(
@@ -80,6 +83,9 @@ export function toSessionDTO(
     aiAgentScope: (session.aiAgentScope as SessionDTO['aiAgentScope']) ?? 'private',
     aiAgentCount: session.aiAgentCount ?? 0,
     lastAiAgentAt: session.lastAiAgentAt?.toISOString() ?? null,
+    aiFollowUpEnabled: session.aiFollowUpEnabled ?? false,
+    aiModerationEnabled: session.aiModerationEnabled ?? false,
+    aiModerationKeywords: session.aiModerationKeywords ?? null,
   }
 }
 

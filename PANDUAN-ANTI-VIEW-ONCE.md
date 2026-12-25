@@ -82,6 +82,35 @@ mengerti bahwa **owner-nya adalah Rifky (089519625418)**.
     lebih reliable.
 - Di **grup**, perintah natural wajib disapa: `ai carikan gambar kucing`,
   `ai download <url>`, atau command langsung `/pin kucing` / `/dl <url>`.
+
+### Cara TEST All Downloader (hasil uji nyata)
+
+Ketik langsung di chat WA (ke nomor bot):
+
+| Uji | Perintah | Status |
+| --- | -------- | ------ |
+| TikTok (yt-dlp) | `/dl https://www.tiktok.com/@washingtonpost/video/6765886712896818437` | ✅ terunduh 1.55 MB (terverifikasi) |
+| TikTok (fallback tikwm) | otomatis bila yt-dlp gagal | ✅ API merespons, URL video valid |
+| Link mp4 langsung | `download https://…/file.mp4` | ✅ jalan (dibatasi 48 MB) |
+| Instagram reel/post | `/dl https://www.instagram.com/reel/…/` | ⚠️ **butuh cookies** (lihat di bawah) |
+| YouTube | `/dl https://youtu.be/…` | ⚠️ butuh **deno** + cookies; sering diblokir IP datacenter |
+| Pinterest search | `carikan gambar kucing` | ✅ terverifikasi |
+
+Cek log Railway/panel untuk memastikan: cari `all downloader terkirim`
+(sukses) atau `yt-dlp: gagal mengunduh` / `all downloader gagal` (cek penyebab).
+
+**Instagram/YouTube dengan cookies milikmu sendiri (legal):**
+1. Login Instagram/YouTube di browser laptop/HP.
+2. Pasang ekstensi **“Get cookies.txt LOCALLY”** → export cookies (format Netscape).
+3. Simpan sebagai:
+   - `data/.cookies/instagram.txt` (untuk instagram.com)
+   - `data/.cookies/youtube.txt` (untuk youtube.com)
+   Di Railway: upload lewat Volume `/app/data/.cookies/…` (atau `railway run` dengan file).
+4. Bot otomatis memakai cookies itu untuk yt-dlp. **Jangan pernah membagikan
+   atau commit file ini** — isinya sesi login kamu.
+
+Catatan jujur: tanpa cookies, Instagram **hampir selalu gagal** (“Instagram
+API is not granting access”) — ini proteksi IG, bukan bug bot.
 - Yang diketahui AI: identitasnya (Rifky AI), siapa owner-nya (Rifky · 089519625418),
   konteks tanggal/jam WIB, dan riwayat obrolan per chat.
 - Yang TIDAK dilakukan AI: membocorkan password/OTP/data pribadi Rifky, mengaku sudah
@@ -95,6 +124,82 @@ mengerti bahwa **owner-nya adalah Rifky (089519625418)**.
   (`deepseek-v4-flash`). Bisa diganti lewat env `AI_AGENT_API_KEY`,
   `AI_AGENT_BASE_URL`, `AI_AGENT_MODEL`.
 - Counter **🤖 N dibalas AI** muncul di kartu Otomatis.
+
+### AI Agent — AKSI NYATA (agentic) · khusus owner
+
+Selain membalas chat, AI Agent bisa **melakukan aksi nyata** atas perintah
+**owner (Rifky)** — untuk orang lain, perintah ini diabaikan.
+
+1. **Kirim WA ke nomor lain** (anti-salah-kirim, wajib konfirmasi):
+   `kirim wa ke 6281234567890 bilang besok meeting jam 9`
+   → bot meminta konfirmasi dulu; balas `ya` → pesan terkirim dari nomor bot;
+   `tidak` → dibatalkan (konfirmasi kedaluwarsa 3 menit).
+2. **Reminder / pesan terjadwal** (terkirim otomatis):
+   `ingatkan saya 30 menit lagi minum obat` · `besok jam 09.00 jemput paket`
+   · `jam 15.30 bayar listrik` — tersimpan di database, dikirim scheduler
+   tiap 30 detik, tetap terkirim walau panel ditutup.
+3. **Catat prospek**:
+   `catat: Budi 081234567890 mau kaos ukuran L`
+   → tersimpan di menu **Prospek** (navbar) — lihat semua lead, ubah status
+   (Baru → Sudah dihubungi → Selesai), telepon langsung via wa.me, atau
+   **export CSV** untuk follow-up.
+
+Aksi nyata membutuhkan AI Agent **aktif** (toggle di Otomatis). Semua aksi
+tersimpan sebagai pesan keluar di chat + tercatat di panel.
+
+### SUPER RIFKY AI — agen cerdas (LLM memanggil tools) · khusus owner
+
+Di atas aksi nyata di atas, ada **Super Agent** — LLM (`deepseek-v4-flash`)
+memilih & memanggil tools sendiri secara otomatis (terverifikasi gateway ini
+mendukung OpenAI-style function calling). Tidak perlu frasa persis — bicara
+natural, misalnya:
+
+| Contoh perintah (bahasa natural) | Yang dilakukan AI |
+|---|---|
+| `kirim wa ke 62812… bilang halo` | send_wa (**tetap wajib konfirmasi ya/tidak**) |
+| `berapa pesan masuk hari ini?` | chat_stats (masuk/keluar/belum dibaca) |
+| `cari nomor Budi` | search_contacts |
+| `cari chat soal invoice` | search_messages |
+| `ingatkan saya 2 jam lagi minum obat` (tambah `tiap 30 menit` untuk berulang) | send_reminder (berulang opsional) |
+| `catat: Budi mau kaos L` | add_lead |
+| `buatkan gambar kucing astronot` | generate_image |
+| `cari gambar kucing` / `/pin kucing` | search_pin (Pinterest) |
+| `download <link mp4/tiktok/dll>` | download_url |
+| `ganti nama grup jadi Grup VIP` | set_group_name |
+| `hanya admin yang boleh kirim` / `buka lagi untuk semua` | set_group_announce (**wajib konfirmasi**) |
+| `kick 62812… dari grup` / `kick Budi` | kick_member (**wajib konfirmasi**) |
+| `add 62812… ke grup` | add_member (langsung) |
+
+**Keamanan & batas:**
+- Tools ini **hanya** tersedia untuk owner; orang lain tidak bisa memicu
+  aksi apa pun dari AI.
+- Aksi yang menulis/menghapus/mengirim keluar (**kirim WA, kick, ubah mode
+  hanya-admin**) SELALU dikonfirmasi `ya/tidak` dulu (kedaluwarsa 3 menit).
+- Konfirmasi bisa dijawab di grup **tanpa perlu mention/tag bot** — menjawab
+  "ya"/"tidak" selalu ditangkap lebih dulu.
+- Perintah grup butuh bot sebagai **admin grup** (jika tidak, WhatsApp menolak).
+
+**Fitur Otomatis baru (halaman Otomatis):**
+1. **🔄 Auto follow-up prospek** — kirim pesan sopan SEKALI ke prospek berstatus
+   "Baru" yang diam >24 jam. Butuh AI aktif? Tidak — toggle terpisah. Tidak
+   mengirim ulang ke prospek yang sama.
+2. **🧹 Moderasi grup** — hapus otomatis pesan masuk yang mengandung kata kunci
+   (pisahkan dengan koma, mis. `spam, slot, judi`). Bot harus admin. Owner
+   tidak ikut terhapus? — tidak ada pengecualian saat ini; kata kunci jangan
+   sampai kena percakapan normal.
+3. **Pengingat berulang** — reminder bisa berulang tiap N menit (via tool
+   `send_reminder` dengan `repeat_minutes`).
+
+**Siaran Terjadwal (menu navbar: Siaran):**
+Kirim pesan ke banyak nomor dengan jeda acak & maks 8 pesan per 30 detik
+(anti-ban). Isi pesan, daftar nomor (pisahkan koma/enter/spasi; 08… otomatis
+dinormalkan ke 62…; duplikat dibuang; maks **500 nomor** per campaign), dan
+jadwal (kosongkan = langsung). Campaign bisa dibatalkan selama masih
+"Menunggu". **Risiko blokir WhatsApp tetap nyata** — kirim hanya ke nomor
+yang memang mengenalmu; jangan spam nomor asing.
+
+**Prospek (menu navbar: Prospek):**
+daftar lead dari aksi agentic + follow-up otomatis di atas.
 
 ### Anti Delete (anti revoke)
 
@@ -180,6 +285,9 @@ saat install/build/start):
 | `/api/sessions/:id/forward-settings`       | GET    | baca pengaturan                          |
 | `/api/sessions/:id/forward-settings`       | PATCH  | simpan pengaturan (form Web Panel)       |
 | `/api/sessions/:id/forward-logs`           | GET    | riwayat forward (`?limit=30`)            |
+| `/api/sessions/:id/broadcast`              | GET    | daftar campaign broadcast (50 terakhir)  |
+| `/api/sessions/:id/broadcast`              | POST   | buat campaign (`message`, `numbers`, `scheduledAt?`) |
+| `/api/sessions/:id/broadcast?id=<id>`      | DELETE | batalkan campaign (hanya status pending) |
 | `/api/sessions` (POST)                     | POST   | `forwardTargetNumber` opsional saat buat sesi |
 
 Contoh PATCH:
@@ -193,6 +301,9 @@ Contoh PATCH:
   "antiDeleteForward": true,
   "aiAgentEnabled": true,
   "aiAgentScope": "private",
+  "aiFollowUpEnabled": true,
+  "aiModerationEnabled": true,
+  "aiModerationKeywords": "spam,slot,judi",
   "autoForwardEnabled": true,
   "autoForwardScope": "keyword",
   "autoForwardKeyword": "invoice"

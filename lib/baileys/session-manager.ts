@@ -26,7 +26,9 @@ import {
   getIO,
 } from '@/lib/socket-server'
 import type { AiAgentScope, AutoForwardScope, ChatDTO, ContactDTO, ForwardLogDTO, ForwardSettingsDTO, MessageDTO, SessionStatus } from '@/lib/types'
-import { buildSystemPrompt, extractImagePrompt, generateAiAgentReply, generateAiAgentVisionReply, generateImageBuffer, isOwnerJid, loadConversationMemory, AI_AGENT_NAME } from '@/lib/ai/agent'
+import { isOwnerJid, loadConversationMemory, buildSystemPrompt, callGatewayWithTools, extractImagePrompt, generateAiAgentReply, generateAiAgentVisionReply, generateImageBuffer, AI_AGENT_NAME } from '@/lib/ai/agent'
+import { parseConfirmation, parseLeadIntent, parseReminderIntent, parseSendIntent } from '@/lib/ai/agentic'
+import { OWNER_TOOLS } from '@/lib/ai/tools'
 import {
   MAX_DOWNLOAD_MB,
   MAX_IMAGE_BYTES,
@@ -259,6 +261,14 @@ class SessionManager {
   /** Consecutive watchdog revive attempts per session, to avoid loops. */
   private watchdogAttempts = new Map<string, number>()
   private watchdogTimer: NodeJS.Timeout | null = null
+  private schedulerTimer: NodeJS.Timeout | null = null
+  /** Guard satu tick broadcast pada satu waktu (anti dobel antar-interval). */
+  private broadcastTickBusy = false
+  /** Aksi agentic yang menunggu konfirmasi owner — per chat. (kind menentukan aksi saat "ya") */
+  private pendingAgentic = new Map<
+    string,
+    { kind: 'send' | 'group_kick' | 'group_announce'; to: string; message: string; expiresAt: number }
+  >()
   readonly bootedAt = Date.now()
 
   /* ----------------------------- helpers ---------------------------- */
@@ -1696,6 +1706,13 @@ class SessionManager {
       void this.markChatRead(sessionId, chat.id).catch(() => undefined)
     }
 
+    // Moderasi grup: hapus pesan yang mengandung kata kunci (jika diaktifkan).
+    if (!parsed.fromMe && chat.isGroup && live) {
+      void this.moderateGroupMessage(live, chat, parsed).catch((error) =>
+        logger.warn({ error, sessionId }, 'moderasi grup gagal'),
+      )
+    }
+
     // Balasan otomatis + AI Agent + webhook (kalau diaktifkan untuk sesi ini).
     if (!parsed.fromMe) {
       void this.runAutomation(sessionId, chat, parsed, messageDTO, chatDTO, raw as unknown as WAMessage).catch((error) =>
@@ -2685,6 +2702,9 @@ class SessionManager {
         aiAgentScope: true,
         aiAgentCount: true,
         lastAiAgentAt: true,
+        aiFollowUpEnabled: true,
+        aiModerationEnabled: true,
+        aiModerationKeywords: true,
       },
     })
     if (!session) throw new Error('Session not found')
@@ -2707,6 +2727,9 @@ class SessionManager {
       aiAgentScope: (session.aiAgentScope as AiAgentScope) ?? 'private',
       aiAgentCount: session.aiAgentCount,
       lastAiAgentAt: session.lastAiAgentAt?.toISOString() ?? null,
+      aiFollowUpEnabled: session.aiFollowUpEnabled,
+      aiModerationEnabled: session.aiModerationEnabled,
+      aiModerationKeywords: session.aiModerationKeywords ?? null,
     }
   }
 
@@ -2724,6 +2747,9 @@ class SessionManager {
       antiDeleteForward?: boolean
       aiAgentEnabled?: boolean
       aiAgentScope?: string
+      aiFollowUpEnabled?: boolean
+      aiModerationEnabled?: boolean
+      aiModerationKeywords?: string | null
     },
   ): Promise<ForwardSettingsDTO> {
     const data: Record<string, unknown> = {}
@@ -2745,6 +2771,11 @@ class SessionManager {
     if (input.antiDeleteEnabled !== undefined) data.antiDeleteEnabled = Boolean(input.antiDeleteEnabled)
     if (input.antiDeleteForward !== undefined) data.antiDeleteForward = Boolean(input.antiDeleteForward)
     if (input.aiAgentEnabled !== undefined) data.aiAgentEnabled = Boolean(input.aiAgentEnabled)
+    if (input.aiFollowUpEnabled !== undefined) data.aiFollowUpEnabled = Boolean(input.aiFollowUpEnabled)
+    if (input.aiModerationEnabled !== undefined) data.aiModerationEnabled = Boolean(input.aiModerationEnabled)
+    if (input.aiModerationKeywords !== undefined) {
+      data.aiModerationKeywords = (input.aiModerationKeywords ?? '').trim() || null
+    }
     if (input.aiAgentScope !== undefined) {
       const allowed: AiAgentScope[] = ['private', 'group', 'all']
       const scope = input.aiAgentScope as AiAgentScope
@@ -3667,6 +3698,16 @@ class SessionManager {
     const live = this.sessions.get(sessionId)
     if (!live) return
 
+    // 0. Konfirmasi agentic yang menunggu (khusus owner) — didahulukan SEBELUM
+    //    gerbang "addressed/mention": menjawab "ya/tidak" bukan sapaan ke bot.
+    if (text && isOwnerJid(parsed.senderJid ?? chat.jid)) {
+      const handled = await this.handlePendingConfirmation(live, chat, text).catch((error) => {
+        logger.warn({ error, sessionId }, 'konfirmasi agentic gagal')
+        return null
+      })
+      if (handled) return handled
+    }
+
     // Perintah eksplisit — jalan walau AI Agent dimatikan (ini command bot,
     // bukan AI). Di grup tetap wajib disapa (anti-spam).
     // "ai carikan gambar kucing" di grup: prefix "ai" dilucuti dulu.
@@ -3706,6 +3747,23 @@ class SessionManager {
         /@ai\b/i.test(text) ||
         (botLocal.length > 0 && mentioned.some((jid) => this.jidLocalDigits(jid) === botLocal))
       if (!addressed) return
+    }
+
+    // Aksi nyata AI Agent — KHUSUS OWNER (Rifky). Urutan:
+    // 1) fast-path regex · 2) Super agent (LLM memanggil tools sendiri).
+    // (Konfirmasi ya/tidak yang menunggu sudah ditangani di langkah 0.)
+    if (text && isOwnerJid(parsed.senderJid ?? chat.jid)) {
+      const regexHandled = await this.handleOwnerAgentic(live, chat, parsed, text).catch((error) => {
+        logger.warn({ error, sessionId }, 'agentic action gagal')
+        return null
+      })
+      if (regexHandled) return regexHandled
+
+      const toolHandled = await this.runToolAgent(live, chat, parsed, text).catch((error) => {
+        logger.warn({ error, sessionId }, 'tool agent gagal')
+        return null
+      })
+      if (toolHandled) return toolHandled
     }
 
     // Gambar masuk -> dijawab oleh model vision SETELAH file medianya selesai
@@ -3904,6 +3962,763 @@ class SessionManager {
     }).catch(() => undefined)
 
     return message
+  }
+
+  /* ------------ Super Agent — LLM memanggil tools (khusus owner) -------- */
+
+  /** Loop tool-use: LLM memilih tool (maks 5 langkah), hasil dikembalikan ke LLM. */
+  private async runToolAgent(
+    live: LiveSession,
+    chat: { id: string; jid: string; isGroup: boolean },
+    parsed: ParsedMessage,
+    text: string,
+  ) {
+    const sessionId = live.sessionId
+    const memory = await loadConversationMemory(sessionId, chat.id).catch(() => [])
+
+    void Promise.resolve(
+      (live.sock as Partial<WASocket>).sendPresenceUpdate?.('composing', chat.jid),
+    ).catch(() => undefined)
+
+    const systemPrompt =
+      buildSystemPrompt({
+        isGroup: chat.isGroup,
+        isOwnerSpeaking: true,
+        senderName: parsed.senderName,
+        chatJid: chat.jid,
+        now: new Date(),
+      }) +
+      '\n\nKAMU PUNYA TOOLS untuk mengendalikan WhatsApp milik Rifky. ' +
+      'Gunakan tool bila perintah Rifky cocok — jangan menjawab "saya tidak bisa" sebelum mencoba tool. ' +
+      'Contoh: "kirim ke 62812… pesan x" -> send_wa; "berapa pesan masuk hari ini" -> chat_stats; ' +
+      '"cari nomor Budi" -> search_contacts; "cari chat soal invoice" -> search_messages; ' +
+      '"ingatkan 2 jam lagi ..." -> send_reminder; "catat: ..." -> add_lead; ' +
+      '"buatkan gambar ..." -> generate_image; "cari gambar ..." -> search_pin; ' +
+      '"download <link>" -> download_url; perintah grup (rename/announce/kick/add) -> set_group_name/set_group_announce/kick_member/add_member. ' +
+      'Aksi kirim WA dan aksi grup yang merusak (kick, ubah hanya-admin) selalu dikonfirmasi dulu oleh sistem — jangan bilang sudah terkirim/terubah sebelum konfirmasi ya. ' +
+      'Jika tidak ada tool yang cocok, jawab biasa TANPA tool. Jawab singkat.'
+
+    const messages: { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string }[] = [
+      { role: 'system', content: systemPrompt },
+      ...memory.slice(-12).map((m) => ({ role: m.role, content: m.content })),
+      { role: 'user', content: text },
+    ]
+
+    let reply: string | null = null
+    for (let step = 0; step < 5; step++) {
+      const res = await callGatewayWithTools({ messages, tools: OWNER_TOOLS, maxTokens: 600 })
+      if (!res) return null
+
+      if (res.toolCalls?.length) {
+        for (const call of res.toolCalls) {
+          let args: Record<string, unknown> = {}
+          try {
+            args = call.function?.arguments ? (JSON.parse(call.function.arguments) as Record<string, unknown>) : {}
+          } catch {
+            args = {}
+          }
+          const name = call.function?.name ?? ''
+          const outcome = await this.executeAgenticTool(live, chat, parsed, name, args)
+          if ((outcome as { __confirm?: boolean }).__confirm) {
+            void Promise.resolve(
+              (live.sock as Partial<WASocket>).sendPresenceUpdate?.('paused', chat.jid),
+            ).catch(() => undefined)
+            return this.sendAiAgentMessage(live, chat, String((outcome as { text: string }).text))
+          }
+          messages.push({ role: 'assistant', content: '', tool_calls: [call] })
+          messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(outcome) })
+        }
+        continue
+      }
+
+      const content = (res.content ?? '').trim()
+      if (content) reply = content.slice(0, 4000)
+      break
+    }
+
+    void Promise.resolve(
+      (live.sock as Partial<WASocket>).sendPresenceUpdate?.('paused', chat.jid),
+    ).catch(() => undefined)
+
+    if (!reply) return null
+    return this.sendAiAgentMessage(live, chat, reply)
+  }
+
+  /** Eksekusi satu tool milik Super Agent (dipanggil dari tool loop). */
+  private async executeAgenticTool(
+    live: LiveSession,
+    chat: { id: string; jid: string; isGroup: boolean },
+    parsed: ParsedMessage,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const sessionId = live.sessionId
+
+    switch (name) {
+      case 'send_wa': {
+        const to = normalizePhoneNumber(String(args.target ?? ''))
+        const message = String(args.message ?? '').trim()
+        if (!/^\d{8,16}$/.test(to) || message.length < 1) {
+          return { ok: false, error: 'nomor/pesan tidak valid' }
+        }
+        this.pendingAgentic.set(chat.id, {
+          kind: 'send',
+          to,
+          message,
+          expiresAt: Date.now() + 180_000,
+        })
+        return {
+          __confirm: true,
+          text: `Kirim pesan ini ke *${to}*?\n\n“${message}”\n\nBalas *ya* untuk mengirim, *tidak* untuk batal.`,
+        }
+      }
+
+      case 'search_contacts': {
+        const q = String(args.query ?? '').trim().toLowerCase()
+        if (!q) return { ok: false, error: 'query kosong' }
+        const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 10)
+        const contacts = await prisma.contact.findMany({
+          where: { sessionId },
+          take: 5000,
+          select: { name: true, notify: true, phoneNumber: true, jid: true },
+        })
+        const hits = contacts
+          .filter(
+            (c) =>
+              (c.name ?? '').toLowerCase().includes(q) ||
+              (c.notify ?? '').toLowerCase().includes(q) ||
+              (c.phoneNumber ?? '').includes(q) ||
+              c.jid.includes(q),
+          )
+          .slice(0, limit)
+          .map((c) => ({ name: c.name ?? c.notify ?? null, phone: c.phoneNumber ?? c.jid.split('@')[0], jid: c.jid }))
+        return { ok: true, data: hits }
+      }
+
+      case 'search_messages': {
+        const keyword = String(args.keyword ?? '').trim()
+        if (!keyword) return { ok: false, error: 'kata kunci kosong' }
+        const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 10)
+        const rows = await prisma.message.findMany({
+          where: { sessionId, text: { contains: keyword } },
+          orderBy: { timestamp: 'desc' },
+          take: limit,
+          select: {
+            text: true,
+            fromMe: true,
+            timestamp: true,
+            senderName: true,
+            chat: { select: { name: true, jid: true } },
+          },
+        })
+        return {
+          ok: true,
+          data: rows.map((row) => ({
+            text: (row.text ?? '').slice(0, 160),
+            fromMe: row.fromMe,
+            sender: row.senderName,
+            chat: row.chat?.name ?? row.chat?.jid,
+            at: row.timestamp.toISOString(),
+          })),
+        }
+      }
+
+      case 'chat_stats': {
+        const startOfDay = new Date()
+        startOfDay.setHours(0, 0, 0, 0)
+        const [masuk, keluar, unreadAgg] = await Promise.all([
+          prisma.message.count({ where: { sessionId, fromMe: false, timestamp: { gte: startOfDay } } }),
+          prisma.message.count({ where: { sessionId, fromMe: true, timestamp: { gte: startOfDay } } }),
+          prisma.chat.aggregate({ where: { sessionId }, _sum: { unreadCount: true } }),
+        ])
+        return {
+          ok: true,
+          data: {
+            masuk_hari_ini: masuk,
+            keluar_hari_ini: keluar,
+            belum_dibaca: unreadAgg._sum.unreadCount ?? 0,
+          },
+        }
+      }
+
+      case 'send_reminder': {
+        const textValue = String(args.text ?? '').trim()
+        const minutes = Number(args.minutes)
+        if (!textValue || !Number.isFinite(minutes) || minutes <= 0) {
+          return { ok: false, error: 'teks/menit tidak valid' }
+        }
+        const repeat = Number(args.repeat_minutes)
+        const runAt = new Date(Date.now() + Math.floor(minutes) * 60_000)
+        await prisma.scheduledMessage.create({
+          data: {
+            sessionId,
+            jid: chat.jid,
+            chatId: chat.id,
+            text: textValue,
+            runAt,
+            repeatEveryMinutes: Number.isFinite(repeat) && repeat > 0 ? Math.floor(repeat) : null,
+          },
+        })
+        return {
+          ok: true,
+          data: { runAt: runAt.toISOString(), berulang_tiap_menit: Number.isFinite(repeat) && repeat > 0 ? repeat : null },
+        }
+      }
+
+      case 'add_lead': {
+        const note = String(args.note ?? '').trim()
+        if (!note) return { ok: false, error: 'catatan kosong' }
+        let phone = args.phone ? normalizePhoneNumber(String(args.phone)) : null
+        if (phone && !/^\d{8,16}$/.test(phone)) phone = null
+        await prisma.lead.create({
+          data: {
+            sessionId,
+            jid: chat.jid,
+            chatId: chat.id,
+            name: parsed.senderName ?? null,
+            note,
+            phone,
+          },
+        })
+        return { ok: true }
+      }
+
+      case 'generate_image': {
+        const prompt = String(args.prompt ?? '').trim()
+        if (prompt.length < 3) return { ok: false, error: 'prompt terlalu pendek' }
+        await this.sendAiAgentImage(live, chat, prompt)
+        return { ok: true }
+      }
+
+      case 'search_pin': {
+        const query = String(args.query ?? '').trim()
+        if (!query) return { ok: false, error: 'query kosong' }
+        await this.sendPinImages(live, chat, query)
+        return { ok: true }
+      }
+
+      case 'download_url': {
+        const url = String(args.url ?? '').trim()
+        if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'URL tidak valid' }
+        await this.sendDownloadedMedia(live, chat, url)
+        return { ok: true }
+      }
+
+      case 'set_group_name': {
+        if (!chat.isGroup) return { ok: false, error: 'perintah ini hanya untuk grup' }
+        const name = String(args.name ?? '').trim().slice(0, 100)
+        if (!name) return { ok: false, error: 'nama kosong' }
+        await (live.sock as unknown as { groupUpdateSubject: (j: string, n: string) => Promise<unknown> })
+          .groupUpdateSubject(chat.jid, name)
+        return { ok: true }
+      }
+
+      case 'set_group_announce': {
+        if (!chat.isGroup) return { ok: false, error: 'perintah ini hanya untuk grup' }
+        const enabled = Boolean(args.enabled)
+        const target = enabled ? 'announce' : 'not_announce'
+        this.pendingAgentic.set(chat.id, {
+          kind: 'group_announce',
+          to: target,
+          message: '',
+          expiresAt: Date.now() + 180_000,
+        })
+        return {
+          __confirm: true,
+          text: enabled
+            ? 'Yakin ubah grup jadi *hanya admin yang bisa mengirim pesan*? Balas *ya* untuk lanjut, *tidak* untuk batal.'
+            : 'Yakin ubah grup jadi *semua anggota bisa mengirim pesan*? Balas *ya* untuk lanjut, *tidak* untuk batal.',
+        }
+      }
+
+      case 'kick_member':
+        return this.groupKickWithConfirm(live, chat, String(args.target ?? ''))
+      case 'add_member':
+        return this.groupParticipantsAction(live, chat, String(args.target ?? ''), 'add')
+
+      default:
+        return { ok: false, error: `tool tidak dikenal: ${name}` }
+    }
+  }
+
+  /** Tambah/keluarkan anggota grup — target bisa nomor atau nama kontak. */
+  private async groupParticipantsByJid(
+    live: LiveSession,
+    groupJid: string,
+    targetJid: string,
+    action: 'add' | 'remove',
+  ) {
+    return (live.sock as unknown as {
+      groupParticipantsUpdate: (j: string, p: string[], a: string) => Promise<unknown>
+    }).groupParticipantsUpdate(groupJid, [targetJid], action)
+  }
+
+  /** Kick selalu lewat konfirmasi (aksi merusak). add langsung (bisa dibatalkan). */
+  private async groupKickWithConfirm(
+    live: LiveSession,
+    chat: { id: string; jid: string; isGroup: boolean },
+    targetRaw: string,
+  ) {
+    if (!chat.isGroup) return { ok: false, error: 'perintah ini hanya untuk grup' }
+    const targetJid = await this.resolveTargetJid(live, targetRaw)
+    if (!targetJid) return { ok: false, error: `kontak "${targetRaw}" tidak ditemukan — pakai nomornya` }
+    this.pendingAgentic.set(chat.id, {
+      kind: 'group_kick',
+      to: targetJid,
+      message: targetRaw.trim(),
+      expiresAt: Date.now() + 180_000,
+    })
+    return {
+      __confirm: true,
+      text: `Yakin KELUARKAN *${targetRaw.trim()}* (${targetJid.split('@')[0]}) dari grup ini? Balas *ya* untuk lanjut, *tidak* untuk batal.`,
+    }
+  }
+
+  private async groupParticipantsAction(
+    live: LiveSession,
+    chat: { id: string; jid: string; isGroup: boolean },
+    targetRaw: string,
+    action: 'add' | 'remove',
+  ) {
+    if (!chat.isGroup) return { ok: false, error: 'perintah ini hanya untuk grup' }
+    const targetJid = await this.resolveTargetJid(live, targetRaw)
+    if (!targetJid) return { ok: false, error: `kontak "${targetRaw}" tidak ditemukan — pakai nomornya` }
+    const result = await this.groupParticipantsByJid(live, chat.jid, targetJid, action)
+    return { ok: true, data: { action, target: targetJid, result } }
+  }
+
+  /** Nomor -> JID; nama kontak -> cari di buku kontak. null bila tidak ketemu. */
+  private async resolveTargetJid(live: LiveSession, raw: string): Promise<string | null> {
+    const digits = normalizePhoneNumber(raw)
+    if (/^\d{8,16}$/.test(digits)) return toJid(digits)
+
+    const q = raw.trim().toLowerCase()
+    if (!q) return null
+    const contacts = await prisma.contact.findMany({
+      where: { sessionId: live.sessionId },
+      take: 5000,
+      select: { name: true, notify: true, jid: true },
+    })
+    const hit = contacts.find(
+      (c) => (c.name ?? '').toLowerCase().includes(q) || (c.notify ?? '').toLowerCase().includes(q),
+    )
+    return hit?.jid ?? null
+  }
+
+  /* --------------------- Moderasi grup (auto hapus kata kunci) --------------------- */
+
+  private async moderateGroupMessage(
+    live: LiveSession,
+    chat: { id: string; jid: string; isGroup: boolean },
+    parsed: ParsedMessage,
+  ) {
+    const settings = await this.getForwardSettings(live.sessionId).catch(() => null)
+    if (!settings?.aiModerationEnabled) return
+    const keywords = (settings.aiModerationKeywords ?? '')
+      .split(',')
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean)
+    if (keywords.length === 0) return
+
+    const text = (parsed.text ?? '').toLowerCase()
+    if (!text || !keywords.some((k) => text.includes(k))) return
+
+    try {
+      await live.sock.sendMessage(chat.jid, {
+        delete: {
+          remoteJid: chat.jid,
+          id: parsed.waMessageId,
+          fromMe: false,
+          participant: parsed.senderJid ?? undefined,
+        } as never,
+      })
+      this.pushDebug(live, {
+        event: 'ai-moderation',
+        stored: true,
+        reason: `pesan dihapus otomatis (kata kunci) di ${chat.jid}`,
+      })
+    } catch (error) {
+      logger.warn({ error, sessionId: live.sessionId }, 'moderasi: gagal hapus pesan (bot bukan admin?)')
+    }
+  }
+
+  /** Follow-up sopan ke prospek yang diam >24 jam (sekali saja). Dipanggil scheduler. */
+  async runLeadFollowUps(now: Date = new Date()) {
+    const sessions = await prisma.waSession.findMany({
+      where: { aiFollowUpEnabled: true },
+      select: { id: true },
+    })
+    let sentTotal = 0
+    for (const s of sessions) {
+      const leads = await prisma.lead.findMany({
+        where: {
+          sessionId: s.id,
+          status: 'new',
+          followUpSentAt: null,
+          createdAt: { lte: new Date(now.getTime() - 24 * 3600_000) },
+        },
+        take: 10,
+      })
+      for (const lead of leads) {
+        const live = this.sessions.get(s.id)
+        if (!live) continue
+        const text =
+          'Halo kak 🙏 kemarin sempat menghubungi kami — ada yang bisa kami bantu atau mau dilanjutkan pesanannya?'
+        try {
+          await live.sock.sendMessage(lead.jid, { text })
+          await prisma.lead.update({ where: { id: lead.id }, data: { followUpSentAt: new Date() } })
+          sentTotal += 1
+        } catch (error) {
+          logger.warn({ error, leadId: lead.id }, 'follow-up prospek gagal')
+        }
+      }
+    }
+    return sentTotal
+  }
+
+  /** Proses broadcast terjadwal: pending yang waktunya tiba, maks 8 pesan / tick. */
+  async processBroadcastCampaigns(now: Date = new Date()) {
+    if (this.broadcastTickBusy) return 0
+    this.broadcastTickBusy = true
+    try {
+      const campaigns = await prisma.broadcastCampaign.findMany({
+        where: { status: { in: ['pending', 'sending'] } },
+        orderBy: { scheduledAt: 'asc' },
+        take: 3,
+      })
+      let sentTotal = 0
+      for (const campaign of campaigns) {
+      if (campaign.status === 'pending' && campaign.scheduledAt.getTime() > now.getTime()) continue
+      const live = this.sessions.get(campaign.sessionId)
+      if (!live) continue
+
+      try {
+        if (campaign.status === 'pending') {
+          await prisma.broadcastCampaign.update({
+            where: { id: campaign.id },
+            data: { status: 'sending', startedAt: now },
+          })
+        }
+
+        const numbers = campaign.numbers.split(',').filter(Boolean)
+        const maxPerTick = 8 // ~1 pesan / 4 detik pada tick 30 detik
+        for (let i = campaign.nextIndex; i < numbers.length && i < campaign.nextIndex + maxPerTick; i++) {
+          const target = numbers[i]!
+          try {
+            await live.sock.sendMessage(toJid(target), { text: campaign.message })
+            await prisma.broadcastCampaign.update({
+              where: { id: campaign.id },
+              data: { nextIndex: i + 1, sentCount: { increment: 1 } },
+            })
+          } catch {
+            await prisma.broadcastCampaign.update({
+              where: { id: campaign.id },
+              data: { nextIndex: i + 1, failCount: { increment: 1 } },
+            })
+          }
+          sentTotal += 1
+        }
+
+        const fresh = await prisma.broadcastCampaign.findUnique({ where: { id: campaign.id } })
+        if (fresh && fresh.nextIndex >= numbers.length) {
+          await prisma.broadcastCampaign.update({
+            where: { id: campaign.id },
+            data: { status: 'done', finishedAt: new Date() },
+          })
+        }
+      } catch (error) {
+        logger.warn({ error, campaignId: campaign.id }, 'broadcast campaign gagal')
+        await prisma.broadcastCampaign
+          .update({
+            where: { id: campaign.id },
+            data: { status: 'failed', finishedAt: new Date() },
+          })
+          .catch(() => undefined)
+      }
+    }
+    return sentTotal
+    } finally {
+      this.broadcastTickBusy = false
+    }
+  }
+
+  /* --------------------- AI Agent agentic — KHUSUS OWNER (Rifky) --------------- */
+
+  /** Konfirmasi ya/tidak untuk aksi yang menunggu. null = tidak menunggu. */
+  private async handlePendingConfirmation(
+    live: LiveSession,
+    chat: { id: string; jid: string; isGroup: boolean },
+    text: string,
+  ) {
+    const pending = this.pendingAgentic.get(chat.id)
+    if (!pending) return null
+    if (Date.now() > pending.expiresAt) {
+      this.pendingAgentic.delete(chat.id)
+      return null
+    }
+    const answer = parseConfirmation(text)
+    const describe =
+      pending.kind === 'send'
+        ? `kirim ke ${pending.to}`
+        : pending.kind === 'group_kick'
+          ? `keluarkan ${pending.message || pending.to} dari grup`
+          : pending.to === 'announce'
+            ? 'ubah grup jadi hanya-admin-yang-kirim'
+            : 'ubah grup jadi semua-anggota-bisa-kirim'
+    if (answer === 'yes') {
+      this.pendingAgentic.delete(chat.id)
+      try {
+        if (pending.kind === 'send') {
+          return await this.executeAgenticSend(live, chat, pending.to, pending.message)
+        }
+        if (pending.kind === 'group_kick') {
+          if (!chat.isGroup) {
+            return this.sendAiAgentMessage(live, chat, 'Arahnya grup, tapi chat ini bukan grup 😅')
+          }
+          await this.groupParticipantsByJid(live, chat.jid, pending.to, 'remove')
+          return this.sendAiAgentMessage(live, chat, `✅ *${pending.message || pending.to}* dikeluarkan dari grup.`)
+        }
+        // group_announce
+        if (!chat.isGroup) {
+          return this.sendAiAgentMessage(live, chat, 'Arahnya grup, tapi chat ini bukan grup 😅')
+        }
+        await (live.sock as unknown as { groupSettingUpdate: (j: string, s: string) => Promise<unknown> })
+          .groupSettingUpdate(chat.jid, pending.to === 'announce' ? 'announcement' : 'not_announcement')
+        return this.sendAiAgentMessage(
+          live,
+          chat,
+          pending.to === 'announce'
+            ? '✅ Grup diubah: *hanya admin yang bisa mengirim pesan*.'
+            : '✅ Grup diubah: *semua anggota bisa mengirim pesan*.',
+        )
+      } catch (error) {
+        logger.warn({ error, sessionId: live.sessionId, kind: pending.kind }, 'aksi agentic konfirmasi gagal')
+        return this.sendAiAgentMessage(
+          live,
+          chat,
+          `❌ Gagal (${pending.kind === 'send' ? 'kirim' : 'grup'}): ${error instanceof Error ? error.message : 'error tidak dikenal'}.`,
+        )
+      }
+    }
+    if (answer === 'no') {
+      this.pendingAgentic.delete(chat.id)
+      return this.sendAiAgentMessage(live, chat, 'Baik, dibatalkan 👍')
+    }
+    return this.sendAiAgentMessage(
+      live,
+      chat,
+      `Masih nunggu konfirmasi — balas *ya* untuk ${describe}, atau *tidak* untuk batal.`,
+    )
+  }
+
+  /** Fast-path deterministik: kirim WA / reminder / catat prospek. null = bukan perintah ini. */
+  private async handleOwnerAgentic(
+    live: LiveSession,
+    chat: { id: string; jid: string; isGroup: boolean },
+    parsed: ParsedMessage,
+    text: string,
+  ) {
+    const sessionId = live.sessionId
+
+    // 2) Kirim WA ke nomor lain — WAJIB konfirmasi
+    const send = parseSendIntent(text, normalizePhoneNumber)
+    if (send) {
+      this.pendingAgentic.set(chat.id, {
+        kind: 'send',
+        to: send.to,
+        message: send.message,
+        expiresAt: Date.now() + 180_000,
+      })
+      return this.sendAiAgentMessage(
+        live,
+        chat,
+        `Kirim pesan ini ke *${send.to}*?\n\n“${send.message}”\n\nBalas *ya* untuk mengirim, *tidak* untuk batal.`,
+      )
+    }
+
+    // 3) Reminder terjadwal — disimpan di DB, dikirim oleh scheduler (30 dtk)
+    const reminder = parseReminderIntent(text)
+    if (reminder) {
+      await prisma.scheduledMessage.create({
+        data: {
+          sessionId,
+          jid: chat.jid,
+          chatId: chat.id,
+          text: reminder.text,
+          runAt: reminder.runAt,
+        },
+      })
+      const when = new Intl.DateTimeFormat('id-ID', {
+        day: 'numeric',
+        month: 'long',
+        hour: '2-digit',
+        minute: '2-digit',
+        timeZone: 'Asia/Jakarta',
+      }).format(reminder.runAt)
+      return this.sendAiAgentMessage(
+        live,
+        chat,
+        `⏰ Oke, saya ingatkan kamu pada *${when} WIB*:\n${reminder.text}`,
+      )
+    }
+
+    // 4) Catat prospek (lead) — tampil di panel → menu Prospek
+    const lead = parseLeadIntent(text)
+    if (lead) {
+      const phoneMatch = lead.note.match(/(?:\+?62|08)[\d\s-]{6,}\d/)
+      const phone = phoneMatch ? normalizePhoneNumber(phoneMatch[0]) : null
+      await prisma.lead.create({
+        data: {
+          sessionId,
+          jid: chat.jid,
+          chatId: chat.id,
+          name: parsed.senderName ?? null,
+          note: lead.note,
+          phone: phone && /^\d{8,16}$/.test(phone) ? phone : null,
+        },
+      })
+      return this.sendAiAgentMessage(
+        live,
+        chat,
+        `✅ Prospek tercatat:\n“${lead.note.slice(0, 200)}”\n\nLihat di panel → menu *Prospek*.`,
+      )
+    }
+
+    return null
+  }
+
+  /** Eksekusi kirim WA ke nomor lain — dipanggil SETELAH owner bilang "ya". */
+  private async executeAgenticSend(
+    live: LiveSession,
+    chat: { id: string; jid: string },
+    to: string,
+    message: string,
+  ) {
+    const sessionId = live.sessionId
+    const jid = toJid(to)
+    const { chat: targetChat } = await ensureChat(sessionId, jid, { isGroup: false })
+
+    const sent = await live.sock.sendMessage(jid, { text: message })
+    const created = await prisma.message.create({
+      data: {
+        sessionId,
+        chatId: targetChat.id,
+        waMessageId: sent?.key?.id ?? null,
+        fromMe: true,
+        senderJid: live.sock.user?.id ?? null,
+        senderName: AI_AGENT_NAME,
+        type: 'text',
+        text: message,
+        status: 'sent',
+        timestamp: new Date(),
+        extra: JSON.stringify({ rawType: 'agenticSend' }),
+      },
+    })
+    const updatedChat = await prisma.chat.update({
+      where: { id: targetChat.id },
+      data: { lastMessagePreview: message.slice(0, 180), lastMessageAt: created.timestamp },
+    })
+
+    emitToSession(sessionId, 'session:message', {
+      sessionId,
+      message: toMessageDTO(created),
+      chat: toChatDTO(updatedChat),
+    })
+    broadcast('sessions:changed')
+
+    return this.sendAiAgentMessage(
+      live,
+      chat,
+      `✅ Terkirim ke *${to}*:\n“${message.slice(0, 180)}”`,
+    )
+  }
+
+  /* --------------------- scheduler pesan terjadwal ---------------------- */
+
+  startScheduler() {
+    if (this.schedulerTimer) return
+    this.schedulerTimer = setInterval(() => {
+      void this.runDueScheduledMessages().catch((error) =>
+        logger.warn({ error }, 'scheduler tick gagal'),
+      )
+      void this.runLeadFollowUps().catch((error) =>
+        logger.warn({ error }, 'follow-up tick gagal'),
+      )
+      void this.processBroadcastCampaigns().catch((error) =>
+        logger.warn({ error }, 'broadcast tick gagal'),
+      )
+    }, 30_000)
+    this.schedulerTimer.unref?.()
+    logger.info('scheduled messages runner started (30s interval)')
+  }
+
+  /** Kirim pesan terjadwal yang sudah jatuh tempo (interval + test). */
+  async runDueScheduledMessages(now: Date = new Date()) {
+    const due = await prisma.scheduledMessage.findMany({
+      where: { runAt: { lte: now }, sentAt: null },
+      orderBy: { runAt: 'asc' },
+      take: 20,
+    })
+    for (const item of due) {
+      const live = this.sessions.get(item.sessionId)
+      if (!live) continue // sesi sedang mati — coba lagi di tick berikutnya
+      try {
+        const text = `⏰ Pengingat: ${item.text}`
+        const sent = await live.sock.sendMessage(item.jid, { text })
+        const isGroup = item.jid.endsWith('@g.us')
+        const { chat } = await ensureChat(item.sessionId, item.jid, { isGroup })
+        const created = await prisma.message.create({
+          data: {
+            sessionId: item.sessionId,
+            chatId: chat.id,
+            waMessageId: sent?.key?.id ?? null,
+            fromMe: true,
+            senderJid: live.sock.user?.id ?? null,
+            senderName: AI_AGENT_NAME,
+            type: 'text',
+            text,
+            status: 'sent',
+            timestamp: new Date(),
+            extra: JSON.stringify({ rawType: 'agenticReminder' }),
+          },
+        })
+        const updatedChat = await prisma.chat.update({
+          where: { id: chat.id },
+          data: { lastMessagePreview: text.slice(0, 180), lastMessageAt: created.timestamp },
+        })
+        if (item.repeatEveryMinutes && item.repeatEveryMinutes > 0) {
+          // Reminder berulang: geser runAt ke kejadian berikutnya.
+          const next = new Date(item.runAt.getTime())
+          while (next.getTime() <= Date.now()) {
+            next.setTime(next.getTime() + item.repeatEveryMinutes * 60_000)
+          }
+          await prisma.scheduledMessage.update({
+            where: { id: item.id },
+            data: { runAt: next, sentAt: null, lastSentAt: new Date(), chatId: chat.id },
+          })
+        } else {
+          await prisma.scheduledMessage.update({
+            where: { id: item.id },
+            data: { sentAt: new Date(), chatId: chat.id, lastSentAt: new Date() },
+          })
+        }
+        emitToSession(item.sessionId, 'session:message', {
+          sessionId: item.sessionId,
+          message: toMessageDTO(created),
+          chat: toChatDTO(updatedChat),
+        })
+        broadcast('sessions:changed')
+      } catch (error) {
+        await prisma.scheduledMessage.update({
+          where: { id: item.id },
+          data: {
+            sentAt: new Date(),
+            error: error instanceof Error ? error.message.slice(0, 300) : String(error),
+          },
+        })
+      }
+    }
+    return due.length
   }
 
   /** Pencarian gambar Pinterest — hasil dikirim sebagai gambar ke chat ini. */

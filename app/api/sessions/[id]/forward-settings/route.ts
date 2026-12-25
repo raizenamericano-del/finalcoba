@@ -15,6 +15,9 @@ const schema = z.object({
   antiDeleteForward: z.boolean().optional(),
   aiAgentEnabled: z.boolean().optional(),
   aiAgentScope: z.enum(['private', 'group', 'all']).optional(),
+  aiFollowUpEnabled: z.boolean().optional(),
+  aiModerationEnabled: z.boolean().optional(),
+  aiModerationKeywords: z.string().trim().max(500).nullable().optional(),
 })
 
 /**

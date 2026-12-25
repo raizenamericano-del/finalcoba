@@ -226,6 +226,77 @@ export async function generateAiAgentVisionReply(input: {
   ])
 }
 
+export interface GatewayTool {
+  type: 'function'
+  function: { name: string; description: string; parameters: Record<string, unknown> }
+}
+
+export interface GatewayToolCall {
+  id: string
+  type: string
+  function: { name: string; arguments: string }
+}
+
+export interface GatewayToolResponse {
+  content: string | null
+  toolCalls: GatewayToolCall[] | null
+}
+
+/**
+ * Panggil gateway dengan TOOLS (function calling) — dipakai agent yang
+ * mengendalikan WhatsApp. Mengembalikan content atau tool_calls mentah.
+ */
+export async function callGatewayWithTools(input: {
+  messages: { role: string; content: unknown }[]
+  tools: GatewayTool[]
+  maxTokens?: number
+}): Promise<GatewayToolResponse | null> {
+  try {
+    const response = await fetch(`${BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: MODEL,
+        messages: input.messages,
+        tools: input.tools,
+        tool_choice: 'auto',
+        max_tokens: input.maxTokens ?? 600,
+        temperature: 0.3,
+      }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    })
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => '')
+      logger.warn({ status: response.status, body: body.slice(0, 300) }, 'AI agent (tools): gateway menolak')
+      return null
+    }
+
+    const data = (await response.json()) as {
+      choices?: {
+        message?: {
+          content?: string | null
+          tool_calls?: GatewayToolCall[]
+        }
+      }[]
+    }
+    const message = data.choices?.[0]?.message
+    if (!message) return null
+    return {
+      content: message.content ?? null,
+      toolCalls: message.tool_calls?.length ? message.tool_calls : null,
+    }
+  } catch (error) {
+    logger.warn({ error }, 'AI agent (tools): gagal memanggil gateway')
+    return null
+  }
+}
+
+export { sanitizeForWhatsApp }
+
 /* ------------------------- buat gambar dari teks ------------------------- */
 
 const cleanPromptFragment = (value: string) =>

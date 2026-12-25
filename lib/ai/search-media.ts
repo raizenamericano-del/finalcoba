@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
@@ -213,6 +214,26 @@ export interface YtDlpResult {
   ext: string
 }
 
+/**
+ * Cookies opsional (format Netscape cookies.txt — hasil export ekstensi
+ * "Get cookies.txt LOCALLY" dll.). Ditaruh di <WA_DATA_DIR>/.cookies/:
+ *   instagram.txt — untuk instagram.com (IG hampir selalu butuh login)
+ *   youtube.txt   — untuk youtube.com/youtu.be (mengurangi blok anti-bot)
+ * File bersifat rahasia (sesi login kamu) — jangan dibagikan/commit ke git.
+ */
+const COOKIES_DIR = path.join(DATA_DIR, '.cookies')
+
+function cookieArgsFor(url: string): string[] {
+  const file = /instagram\.com/i.test(url)
+    ? 'instagram.txt'
+    : /youtube\.com|youtu\.be/i.test(url)
+      ? 'youtube.txt'
+      : null
+  if (!file) return []
+  const fullPath = path.join(COOKIES_DIR, file)
+  return fsSync.existsSync(fullPath) ? ['--cookies', fullPath] : []
+}
+
 /** Unduh pakai yt-dlp ke direktori sementara. Pemanggil bertanggung jawab menghapus. */
 export async function downloadWithYtDlp(
   url: string,
@@ -231,6 +252,7 @@ export async function downloadWithYtDlp(
         '--no-warnings',
         '--max-filesize',
         `${maxMB}M`,
+        ...cookieArgsFor(url),
         '-f',
         'b[ext=mp4]/b',
         '--no-mtime',
