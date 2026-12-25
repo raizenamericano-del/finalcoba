@@ -111,6 +111,22 @@ Cek log Railway/panel untuk memastikan: cari `all downloader terkirim`
 
 Catatan jujur: tanpa cookies, Instagram **hampir selalu gagal** (“Instagram
 API is not granting access”) — ini proteksi IG, bukan bug bot.
+
+**Alternatif otomatis (IG Cookie Updater) — kalau malas export manual tiap 2–4 minggu:**
+Repo [`vovinacci/instagram-cookie-generator`](https://github.com/vovinacci/instagram-cookie-generator)
+mengotomatiskan login IG (headless Firefox via Selenium) dan **refresh cookies
+Netscape secara berkala** ke folder/healthz yang bisa dipantau. Itu akun IG kamu
+sendiri, bukan bajakan — tapi perhatikan:
+- Otomasi login adalah hal yang paling diblokir/dideteksi Meta — akun bisa kena
+  checkpoint/"suspicious login", apalagi jalan dari **IP datacenter Railway**.
+  Lebih aman dijalankan di PC/VPS rumah (IP residential) daripada di Railway.
+- Butuh Python 3.13 + Docker terpisah; cookies tetap harus di-mount ke `/app/data/.cookies/`.
+- Setelah container jalan, arahkan volume cookies-nya ke path yang sama dengan bot
+  (`instagram.txt`) — yt-dlp langsung memakainya tanpa perubahan kode.
+- Kalau IG masih memblokir, tidak ada yang bisa menolong selain memperlambat
+  frekuensi download atau memakai VPS residential.
+Bot TIDAK menjalankan tool ini untuk kamu — cukup pakai hasil ekspornya.
+
 - Yang diketahui AI: identitasnya (Rifky AI), siapa owner-nya (Rifky · 089519625418),
   konteks tanggal/jam WIB, dan riwayat obrolan per chat.
 - Yang TIDAK dilakukan AI: membocorkan password/OTP/data pribadi Rifky, mengaku sudah

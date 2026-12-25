@@ -109,6 +109,21 @@ const manager = sessionManager as unknown as {
 const now = () => Math.floor(Date.now() / 1000)
 const mk = (o: Record<string, unknown>) => ({ pushName: 'Kontak', messageTimestamp: now(), ...o } as never)
 
+// PNG noise 160x160 deterministik — untuk mock i.pinimg.com (harus lolos
+// validateImageBuffer: magic bytes, dimensi >=150, stdev tinggi, >=10 KB).
+const noisePng: Buffer = await (async () => {
+  const sharp = (await import('sharp')).default
+  const size = 160
+  const channels = 3
+  const data = Buffer.alloc(size * size * channels)
+  let seed = 42
+  for (let i = 0; i < data.length; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    data[i] = (seed >>> 16) & 0xff
+  }
+  return sharp(data, { raw: { width: size, height: size, channels } }).png().toBuffer()
+})()
+
 console.log('\n=== 1. VIEW ONCE: parsing + media node + status ===')
 const voImage = mk({
   key: { remoteJid: '6281111111111@s.whatsapp.net', fromMe: false, id: 'VO1' },
@@ -888,8 +903,8 @@ console.log('\n=== 22. AI AGENT (Rifky AI) ===')
       return {
         ok: true,
         status: 200,
-        headers: { get: () => 'image/jpeg' },
-        arrayBuffer: async () => Buffer.alloc(4096, 7).buffer,
+        headers: { get: () => 'image/png' },
+        arrayBuffer: async () => noisePng.buffer.slice(noisePng.byteOffset, noisePng.byteOffset + noisePng.byteLength),
         text: async () => '',
         json: async () => ({}),
       } as unknown as Response
@@ -915,8 +930,8 @@ console.log('\n=== 22. AI AGENT (Rifky AI) ===')
       return {
         ok: true,
         status: 200,
-        headers: { get: (h: string) => (h === 'content-type' ? 'image/jpeg' : h === 'content-length' ? '5000' : null) },
-        arrayBuffer: async () => Buffer.alloc(5000, 9).buffer,
+        headers: { get: (h: string) => (h === 'content-type' ? 'image/png' : h === 'content-length' ? String(noisePng.length) : null) },
+        arrayBuffer: async () => noisePng.buffer.slice(noisePng.byteOffset, noisePng.byteOffset + noisePng.byteLength),
         text: async () => '',
       } as unknown as Response
     }

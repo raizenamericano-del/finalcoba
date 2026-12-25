@@ -41,7 +41,10 @@ import {
   parseDownloadIntent,
   parsePinIntent,
   searchPinterestImages,
+  validateImageBuffer,
+  hasCookiesFor,
 } from '@/lib/ai/search-media'
+import { sanitizeWhatsappText } from '@/lib/ai/wa-format'
 import { chatDisplayName, isPlaceholderChatName, jidToNumber, normalizePhoneNumber, toJid } from '@/lib/utils'
 import { createAuthState, hasStoredCreds, removeAuthState } from './auth-state'
 import { storeIncomingMedia } from './media'
@@ -3898,7 +3901,8 @@ class SessionManager {
     reply: string,
   ) {
     const sessionId = live.sessionId
-    const sent = await live.sock.sendMessage(chat.jid, { text: reply })
+    const cleanReply = sanitizeWhatsappText(reply) || reply.trim().slice(0, 4000) || 'Baik 👍'
+    const sent = await live.sock.sendMessage(chat.jid, { text: cleanReply })
     if (!sent) throw new Error('Baileys gagal mengirim balasan AI Agent')
 
     const message = await this.persistAiAgentOutgoing(live, chat, { type: 'text', text: reply }, sent.key?.id)
@@ -4729,7 +4733,7 @@ class SessionManager {
   ) {
     const sessionId = live.sessionId
     try {
-      const urls = await searchPinterestImages(query, 5)
+      const urls = await searchPinterestImages(query, 8)
       if (urls.length === 0) {
         return this.sendAiAgentMessage(
           live,
@@ -4740,8 +4744,19 @@ class SessionManager {
 
       const dir = await ensureDir(sessionMediaDir(sessionId))
       let sentCount = 0
-      for (const [index, url] of urls.slice(0, 5).entries()) {
-        const dl = await downloadBuffer(url, { maxBytes: MAX_IMAGE_BYTES, mustBeMimePrefix: 'image/' })
+      for (const [index, item] of urls.slice(0, 5).entries()) {
+        let dl: import('@/lib/ai/search-media').DownloadedBuffer | null = null
+        for (const candidate of [item.url, ...item.fallbacks]) {
+          const attempt = await downloadBuffer(candidate, { maxBytes: MAX_IMAGE_BYTES, mustBeMimePrefix: 'image/' })
+          if (!attempt) continue
+          const valid = await validateImageBuffer(attempt.buffer)
+          if (!valid.ok) {
+            logger.warn({ candidate, reason: valid.reason }, 'gambar pinterest ditolak (tidak valid)')
+            continue
+          }
+          dl = attempt
+          break
+        }
         if (!dl) continue
         const subtype = dl.mime.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg'
         const fileName = `pin-${Date.now()}-${index + 1}.${subtype}`
@@ -4847,11 +4862,18 @@ class SessionManager {
       ).catch(() => undefined)
 
       if (!buffer) {
+        const needsCookies =
+          (/instagram\.com/i.test(url) || /youtube\.com|youtu\.be/i.test(url)) && !hasCookiesFor(url)
+        const cookieHint = /instagram\.com/i.test(url)
+          ? 'Instagram hampir selalu menolak tanpa login — taruh cookies IG kamu di `data/.cookies/instagram.txt` (Netscape format) lalu restart panel; lihat panduan “Cookies Instagram/YouTube”.'
+          : 'YouTube sering diblokir — coba tambahkan `data/.cookies/youtube.txt`.'
         return this.sendAiAgentMessage(
           live,
           chat,
-          'Maaf, tautannya gagal diunduh 🙏 Penyebab umum: situs memblokir, videonya lebih dari ' +
-            `${MAX_DOWNLOAD_MB} MB, atau link-nya bukan media. Coba link langsung mp4/mp3, atau sumber lain.`,
+          needsCookies
+            ? `Maaf, tautannya gagal diunduh 🙏 ${cookieHint}`
+            : 'Maaf, tautannya gagal diunduh 🙏 Penyebab umum: situs memblokir, videonya lebih dari ' +
+                `${MAX_DOWNLOAD_MB} MB, atau link-nya bukan media. Coba link langsung mp4/mp3, atau sumber lain.`,
         )
       }
 

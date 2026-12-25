@@ -3,6 +3,7 @@ import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
+import sharp from 'sharp'
 import { logger } from '@/lib/logger'
 
 /**
@@ -84,8 +85,53 @@ export function kindToMime(kind: MediaKind, ext: string): string {
   return 'application/octet-stream'
 }
 
-/** Cari gambar di Pinterest (tanpa login). Mengembalikan URL i.pinimg.com kualitas 736x. */
-export async function searchPinterestImages(query: string, limit = 6): Promise<string[]> {
+/** Tebak format gambar dari magic bytes. */
+export function sniffImageType(buffer: Buffer): 'jpg' | 'png' | 'gif' | 'webp' | null {
+  if (buffer.length < 12) return null
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'jpg'
+  if (buffer.readUInt32BE(0) === 0x89504e47) return 'png'
+  const head6 = buffer.toString('ascii', 0, 6)
+  if (head6 === 'GIF87a' || head6 === 'GIF89a') return 'gif'
+  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'webp'
+  return null
+}
+
+export const MIN_IMAGE_BYTES = 10 * 1024
+export const MIN_IMAGE_DIMENSION = 150
+
+/**
+ * Validasi hasil unduhan gambar (anti "gambar polos/placeholder/error page"):
+ *  (1) ukuran minimal, (2) magic bytes gambar valid, (3) dimensi minimal,
+ *  (4) bukan gambar nyaris-polos (stdev semua kanal RGB < 10).
+ */
+export async function validateImageBuffer(
+  buffer: Buffer,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (buffer.length < MIN_IMAGE_BYTES) return { ok: false, reason: `berkas terlalu kecil (${buffer.length} B)` }
+  if (!sniffImageType(buffer)) return { ok: false, reason: 'bukan file gambar (mungkin halaman error/HTML)' }
+  try {
+    const image = sharp(buffer, { failOn: 'none' })
+    const meta = await image.metadata()
+    const width = meta.width ?? 0
+    const height = meta.height ?? 0
+    if (width < MIN_IMAGE_DIMENSION || height < MIN_IMAGE_DIMENSION) {
+      return { ok: false, reason: `dimensi terlalu kecil (${width}x${height})` }
+    }
+    const stats = await sharp(buffer, { failOn: 'none' }).stats()
+    const rgb = stats.channels.slice(0, 3)
+    const flat = rgb.length > 0 && rgb.every((channel) => channel.stdev < 10)
+    if (flat) return { ok: false, reason: 'gambar nyaris polos (placeholder/rusak)' }
+    return { ok: true }
+  } catch {
+    return { ok: false, reason: 'gambar tidak bisa didekode (korup)' }
+  }
+}
+
+/** Cari gambar di Pinterest (tanpa login). Mengembalikan URL i.pinimg.com kualitas tertinggi + fallback. */
+export async function searchPinterestImages(
+  query: string,
+  limit = 6,
+): Promise<{ url: string; fallbacks: string[] }[]> {
   const url = `https://www.pinterest.com/search/pins/?q=${encodeURIComponent(query)}`
   try {
     const response = await fetch(url, {
@@ -102,10 +148,14 @@ export async function searchPinterestImages(query: string, limit = 6): Promise<s
       /https:\/\/i\.pinimg\.com\/(?:236x|474x|564x|736x|originals)\/[A-Fa-f0-9]+\/[A-Fa-f0-9/]+\.(?:jpe?g|png|webp)/gi,
     )
     if (!matches?.length) return []
-    const upgraded = matches.map((raw) =>
-      raw.replace(/i\.pinimg\.com\/(?:236x|474x|564x)\//i, 'i.pinimg.com/736x/'),
-    )
-    return [...new Set(upgraded)].slice(0, limit)
+    const upgraded = matches.map((raw) => ({
+      url: raw.replace(/i\.pinimg\.com\/(?:236x|474x|564x)\//i, 'i.pinimg.com/736x/'),
+      fallbacks: [raw], // kualitas asli dipakai bila versi 736x ditolak CDN
+    }))
+    const seen = new Set<string>()
+    return upgraded
+      .filter((item) => (seen.has(item.url) ? false : (seen.add(item.url), true)))
+      .slice(0, limit)
   } catch (error) {
     logger.warn({ error, query }, 'Pinterest: pencarian gagal')
     return []
@@ -232,6 +282,17 @@ function cookieArgsFor(url: string): string[] {
   if (!file) return []
   const fullPath = path.join(COOKIES_DIR, file)
   return fsSync.existsSync(fullPath) ? ['--cookies', fullPath] : []
+}
+
+/** True jika file cookies untuk host URL tersedia (instagram.txt / youtube.txt). */
+export function hasCookiesFor(url: string): boolean {
+  const file = /instagram\.com/i.test(url)
+    ? 'instagram.txt'
+    : /youtube\.com|youtu\.be/i.test(url)
+      ? 'youtube.txt'
+      : null
+  if (!file) return false
+  return fsSync.existsSync(path.join(COOKIES_DIR, file))
 }
 
 /** Unduh pakai yt-dlp ke direktori sementara. Pemanggil bertanggung jawab menghapus. */

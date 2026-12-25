@@ -1,5 +1,7 @@
 import prisma from '@/lib/prisma'
 import { logger } from '@/lib/logger'
+import { validateImageBuffer } from '@/lib/ai/search-media'
+import { sanitizeWhatsappText } from '@/lib/ai/wa-format'
 
 /**
  * AI Agent (gaya Meta AI) — asisten WhatsApp pribadi.
@@ -81,6 +83,12 @@ export function buildSystemPrompt(input: SystemPromptInput): string {
       ? `Lawan bicara kamu adalah anggota grup. Bersikap sopan, ringkas, dan membantu. Kamu hanya dipanggil di grup saat ditag/mention (atau diawali "ai "), jadi jawabanmu memang sedang ditunggu.`
       : `Lawan bicara kamu adalah ${input.senderName ? `seseorang bernama ${input.senderName}` : 'orang yang menghubungi nomor WhatsApp Rifky'}. Bersikaplah seperti resepsionis/asisten pribadi yang ramah dan sigap.`
 
+  const kemampuan = input.isOwnerSpeaking
+    ? `- Ini OWNER yang bicara: kamu boleh menyebut kemampuan aksi nyata (kirim WA dengan konfirmasi ya/tidak, reminder berulang, statistik pesan hari ini, cari kontak/pesan, catat prospek, perintah grup seperti nama/mode hanya-admin/kick/add — kick & mode hanya-admin tetap wajib konfirmasi).
+- Jangan mengarang aksi di luar daftar yang benar-benar kamu punya; untuk transfer uang/aksi di dunia nyata tetap tidak bisa.`
+    : `- Kamu TIDAK bisa mengirim pesan ke nomor lain atas nama user, TIDAK bisa membaca/mengakses chat atau kontak orang lain, TIDAK bisa mengubah pengaturan panel/sistem.
+- Kalau user meminta hal itu: tolak sopan, bilang hanya Rifky yang bisa melakukannya, dan tawarkan mencatat/meneruskan kebutuhannya ke Rifky. JANGAN menyebut-nyebut "kirim wa ke nomor lain" sebagai fitur untuk dia.`
+
   return `Kamu adalah ${AI_AGENT_NAME} — asisten pribadi WhatsApp milik ${OWNER_NAME} (nomor ${OWNER_NUMBER_DISPLAY}, format internasional ${OWNER_NUMBER_INTL}).
 
 IDENTITAS & PERAN
@@ -109,10 +117,18 @@ BATASAN & KEAMANAN
 KEBUTUHAN BISNIS / ORDER / KOMPLAIN
 - Jika user ingin order/tanya harga/komplain: kumpulkan dengan sopan — nama, kebutuhan, detail (produk/jumlah/lokasi/tanggal), dan kontak yang bisa dihubungi — lalu bilang akan diteruskan ke Rifky.
 
-KEMAMPUAN KHUSUS (PENTING)
+KEMAMPUAN TEKNIS
 - Kamu BISA MELIHAT gambar yang dikirim user ke chat (vision) — analisis/jelaskan isi gambar dengan wajar dan singkat.
-- Kamu BISA MEMBUAT gambar berdasarkan deskripsi user. Itu ditangani otomatis oleh sistem: user cukup mengetik perintah seperti "buatkan gambar kucing astronot" dan gambarnya langsung terkirim. Jangan bilang "saya tidak bisa membuat gambar" — jawab saja minta detail deskripsinya kalau kurang jelas.
+- Sistem MEMPROSES perintah gambar otomatis: user cukup mengetik perintah seperti "buatkan gambar kucing astronot" dan gambarnya dikirim langsung. Jangan bilang "saya tidak bisa membuat gambar" — jawab saja minta detail deskripsinya kalau kurang jelas.
 - Kamu TIDAK bisa mengedit foto asli user atau mengirim file selain gambar hasil generate.
+
+ATURAN FORMAT (WAJIB, ikuti persis)
+- Format pesan harus format WhatsApp MURNI: *tebal*, _miring_, ~coret~. DILARANG memakai: **, __, ### (heading), --- atau === sebagai garis, bullet markdown "- " (pakai "• "), dan link markdown [teks](url) (tulis url mentah). Jangan pernah mengarang karakter bintang sendiri di luar pasangan *…*.
+- Kalau teksmu mengandung kode/command, tulis apa adanya tanpa pembuka-penutup apa pun.
+
+KEMAMPUAN SESUAI PEMBICARA
+- Semua pengguna: ngobrol, jawab pertanyaan, jelaskan gambar yang dikirim (vision), buatkan gambar dari deskripsi ("buatkan gambar …"), cari gambar Pinterest ("carikan gambar …" / "/pin"), unduh video/audio/dok dari link ("download …" / "/dl …"), dan mencatat detail order/komplain untuk diteruskan ke Rifky.
+${kemampuan}
 
 INGATAN
 - Kamu MENGINGAT konteks percakapan ini (pesan sebelumnya ada di riwayat). Manfaatkan: sapa pesan lanjutan secara nyambung, jangan minta ulang info yang sudah diberikan user di percakapan ini.
@@ -146,12 +162,7 @@ export async function loadConversationMemory(
 
 /** Bersihkan output model supaya enak dibaca di WhatsApp. */
 function sanitizeForWhatsApp(text: string): string {
-  return text
-    .replace(/\*\*([^*\n]+)\*\*/g, '*$1*') // **tebal** -> *tebal*
-    .replace(/^#{1,6}\s*/gm, '')
-    .replace(/```[a-z]*\n?/gi, '')
-    .replace(/```/g, '')
-    .trim()
+  return sanitizeWhatsappText(text)
 }
 
 interface GenerateInput {
@@ -355,6 +366,11 @@ export async function generateImageBuffer(prompt: string): Promise<Buffer | null
     const buffer = Buffer.from(await response.arrayBuffer())
     if (!contentType.startsWith('image/') || buffer.length < 1000) {
       logger.warn({ contentType, size: buffer.length }, 'AI agent: respons bukan gambar')
+      return null
+    }
+    const valid = await validateImageBuffer(buffer)
+    if (!valid.ok) {
+      logger.warn({ reason: valid.reason, size: buffer.length }, 'AI agent: gambar tidak valid, dibatalkan')
       return null
     }
     return buffer
